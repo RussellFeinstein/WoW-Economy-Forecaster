@@ -179,7 +179,7 @@ tests/
 | ML | **LightGBM** | Fast training, handles mixed types, interpretable feature importances |
 | HTTP | **httpx** | Async-capable, used for Blizzard OAuth2 + API calls |
 | Reporting | **CLI-first + optional Streamlit** | Terminal reports work headlessly; Streamlit is zero-cost when not needed |
-| Tests | **pytest** | Standard; 1,842 tests across 24 groups |
+| Tests | **pytest** | Standard; 1,936 tests across 24 groups |
 
 ### Transfer Learning Architecture
 
@@ -363,6 +363,50 @@ the table even when the range holds no normalized rows.
 ```bash
 wow-forecaster backfill-rollups    [--realm SLUG] [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] \
                                    [--only-behind] [--batch-days N] [--dry-run]
+```
+
+### Observation Salvage
+
+Copies the raw hours that only a damaged database file still holds into the
+configured database, then normalizes and rolls up each UTC date as of itself.
+The cloud bucket keeps 30 days, so after an outage longer than that the older
+hours survive only in the old file.
+
+The source file is never changed and nothing read from it is trusted:
+
+- It is opened immutable on its own connection, so no lock is taken and no
+  `-wal` or `-shm` file appears beside it. A source with a non-empty `-wal` is
+  refused, and so is a source that is the configured database.
+- An hour is copied only when the source's own ledger shows a capture in it.
+- Rows are checked one at a time. A row with a value of the wrong type, an
+  unknown faction or source, a negative price or count, a date outside the hour
+  it was read for, or an item the target does not know is left out and counted.
+- Each copied hour is compared with the row count its capture recorded.
+
+Each date is normalized against the 30 days of rollups before it and never a
+later day, so a price from October is not screened against December. A date
+that already has a rollup and no raw rows is skipped, which makes a rerun after
+the pruner has cleared the salvaged rows free. `--dry-run` lists what would be
+copied, takes no lock and writes nothing. `--limit-days N` stops after N dates
+that had work.
+
+| Hour reads | Meaning | Exit |
+|---|---|---|
+| `short` | rows were left out by the row check; the counts otherwise agree | 1 |
+| `mismatch` | the rows read differ from the count on record | 1 |
+| `missing` | a count is on record and neither file holds the hour | 1 |
+| `no capture` | rows with no capture on record; not copied | 1 |
+| `raising` | the source could not be read for that hour; nothing copied | 1 |
+| `unverified` | the capture's run never recorded a count; copied | 0 |
+
+A run that copied rows and could not check a single hour against a count also
+exits 1. The last line reads `finished with ...` when there are hours to review
+and `stopped: <error>` when the run ended on an error from the target database.
+In both cases the same command run again picks up where it left off.
+
+```bash
+wow-forecaster salvage-observations --from-db PATH --until YYYY-MM-DD [--since YYYY-MM-DD] \
+                                    [--dry-run] [--limit-days N]
 ```
 
 ### Database Backup
@@ -724,7 +768,7 @@ Freshness badges: Every tab shows a green/orange/red badge (`FRESH` / `STALE` / 
 ## Running Tests
 
 ```bash
-# All 1,842 tests
+# All 1,936 tests
 pytest
 
 # With coverage

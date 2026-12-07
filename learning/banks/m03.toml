@@ -288,6 +288,17 @@ is no finer edge available. That removes a sawtooth (the old cutoff swept throug
 the day between runs, so the window's left edge shifted by an hour every hour)
 and costs sub-1% of a 30-day baseline. Both are worth less than the reproducibility
 point above, which is untouched.
+
+Issue #178 closed the leak for one caller and left the default where it was. The
+salvage copies October days into a database whose rollups already run to
+December, the widest gap between a row and "now" this pipeline has had to score
+across. NormalizeStage.run(as_of=D) normalizes only date D's rows, with the clock
+at D's last instant and an upper bound, obs_date < D, bound beside the lower one.
+For that caller the baseline is the 30 days before the row's own date, and
+running it again gives the same z-scores, because nothing in the window depends
+on when it runs. A scheduled run and the drain pass no as_of, so both
+consequences above still describe them. q21 is about why a clock alone was not
+the fix.
 """
 source = "wow_forecaster/pipeline/normalize.py"
 anchor = "cutoff = (now - timedelta(days=window_days)).date().isoformat()"
@@ -933,3 +944,56 @@ options = [
 source = "wow_forecaster/db/rollup.py"
 anchor = "an UPSERT can replace an item's row but cannot remove the row of an item"
 see_also = ["wow_forecaster/governance/pruner.py", "wow_forecaster/cli.py"]
+
+[[question]]
+id = "m03-q21"
+kind = "mcq"
+prompt = """
+_fetch_rolling_stats has taken an injectable clock since #123. Issue #178 had to
+normalize days that were weeks old: raw rows copied out of a damaged database
+file into one whose rollups already ran on past them.
+
+The obvious first move is to call it with the clock set back to the old day, so
+the window lands where the rows are. Why was that not enough, and what else does
+NormalizeStage.run(as_of=D) do?
+"""
+answer = """
+A clock moves the start of the window and nothing else.
+
+The predicate is obs_date >= now - 30 days (q06). Setting the clock back to day D
+slides that lower edge to D - 30 and leaves the window open on the right, so it
+reads every rollup from D - 30 up to the newest one in the table. An October
+price would be scored against a baseline made mostly of November and December.
+That is the q06 leak at its widest, and a past clock does nothing about it.
+
+So the bound is its own keyword. _fetch_rolling_stats(..., before=D) adds
+AND obs_date < ? beside the lower bound, and the window becomes the 30 days
+before D: not D itself, not anything after it. It is separate from the clock on
+purpose. The older baseline tests pass a clock only to make the window
+deterministic, and if a clock implied the bound they would all have moved, with
+no failure to show for it, off the statement production runs.
+
+The second half is scope. NormalizeStage had one mode: every unprocessed row in
+the table, one baseline for the lot. A baseline cut off at D is right only for
+rows observed on D, and unprocessed rows of other dates can sit beside them (a
+drain call that dies in normalize leaves rows on two UTC dates). So as_of also
+narrows the stage's three reads to D's rows, and the caller walks the dates
+oldest first, rolling each one up before the next is normalized. Day D + 1 is
+then scored against a window that holds the day D it just built.
+
+One more thing follows from the scope. The scoped batch read pages by key
+(obs_id > the last id seen) where the unscoped read needs no key. Unscoped,
+every row a batch returns is marked processed and leaves the partial index, so
+the lowest unprocessed id always moves on. Scoped, the rows of other dates stay
+in that index, and without the key every 1,000-row batch would walk past all of
+them again.
+"""
+options = [
+  { text = "A clock only moves the window's lower edge. The upper edge needs its own bound (obs_date < D), and the rows read have to be limited to D as well, because a baseline cut off at D is wrong for unprocessed rows of any other date", correct = true },
+  { text = "It was enough: with the clock at D the window is D - 30 to D, and as_of is a convenience that builds that clock", note = "The window has no right edge to move. obs_date >= cutoff is the whole predicate, so a past clock still reads every later rollup." },
+  { text = "The clock could be injected in tests only, so a second parameter had to carry the date in production", note = "The clock is an ordinary keyword and the stage passes it through. What it cannot do is cap the window." },
+  { text = "Old rows had to be re-ingested first, because normalize takes each row's date from the ingestion ledger", note = "Normalize reads the raw row's own observed_at. The ledger is how the salvage checks its counts, not how a row is dated." },
+]
+source = "wow_forecaster/pipeline/normalize.py"
+anchor = "clock alone moves the window's start and leaves its end"
+see_also = ["wow_forecaster/pipeline/salvage_stage.py", "tests/test_pipeline/test_normalize.py"]

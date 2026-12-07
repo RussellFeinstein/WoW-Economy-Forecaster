@@ -585,7 +585,7 @@ class TestDryRun:
         add_capture(source, hour_key(0, 5), [100.0, 101.0])
         Path(str(source) + "-wal").write_bytes(bytes(32))
 
-        with pytest.raises(mod.SalvageRefused, match="-wal"):
+        with pytest.raises(mod.SalvageRefusedError, match="-wal"):
             _salvage(pair)
 
         assert hours_held(target) == {}
@@ -598,7 +598,7 @@ class TestRefusals:
         mod = _mod()
         add_capture(target, hour_key(0, 5), [100.0, 101.0])
 
-        with pytest.raises(mod.SalvageRefused, match="same file"):
+        with pytest.raises(mod.SalvageRefusedError, match="same file"):
             mod.salvage_observations(
                 config_for(target), from_db=str(target), since=day(0), until=day(1),
                 db_path=str(target),
@@ -616,7 +616,7 @@ class TestRefusals:
         conn.commit()
         conn.close()
 
-        with pytest.raises(mod.SalvageRefused, match="extra"):
+        with pytest.raises(mod.SalvageRefusedError, match="extra"):
             _salvage(pair)
 
         assert hours_held(target) == {}
@@ -626,7 +626,7 @@ class TestRefusals:
         _, target = pair
         mod = _mod()
 
-        with pytest.raises(mod.SalvageRefused, match="does not exist"):
+        with pytest.raises(mod.SalvageRefusedError, match="does not exist"):
             mod.salvage_observations(
                 config_for(target), from_db=str(tmp_path / "nowhere.db"),
                 since=day(0), until=day(1), db_path=str(target),

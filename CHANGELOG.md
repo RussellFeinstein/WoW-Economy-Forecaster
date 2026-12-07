@@ -7,7 +7,15 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- `salvage-observations` copies the raw hours that only a damaged database file still holds into the configured database, then normalizes and rolls up each UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178), one of the gates for the recovery in [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175)). `--from-db` names the old file, `--until` and `--since` bound the dates, `--dry-run` lists what would be copied and writes nothing, and `--limit-days` stops after that many dates.
+  - The old file is opened immutable and is never changed: no lock is taken and no `-wal` or `-shm` file appears beside it.
+  - Rows are checked one at a time. A row with a value of the wrong type, an unknown faction or source, a negative price or count, a date outside the hour it was read for, or an unknown item is left out and counted, so one damaged row cannot stop the run or cost its hour.
+  - An hour is copied only when the old file's own ledger shows a capture in it, and each copied hour is compared with the row count that capture recorded. Hours that come up short, do not match, are missing, have no capture, or cannot be read are listed and the command exits 1.
+  - A date that already has a rollup and no raw rows is skipped, so a rerun after the pruner has cleared the salvaged rows costs nothing. A run that stops part way is finished by running the same command again.
+
 ### Changed
+- The hourly lock file names the command that holds it. A lock taken by `salvage-observations` says so; one taken by `sync-snapshots` reads as before.
 - The normalize stage can normalize one UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178)). `NormalizeStage.run(as_of=date)` reads only that date's unprocessed rows and screens them against the 30 days of rollups before the date, never the date itself or a later one. A scheduled run passes no date and issues the same statements as before.
 
 ## [2.16.0] - 2026-12-07
