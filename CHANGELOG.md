@@ -7,6 +7,9 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- The normalize stage can normalize one UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178)). `NormalizeStage.run(as_of=date)` reads only that date's unprocessed rows and screens them against the 30 days of rollups before the date, never the date itself or a later one. A scheduled run passes no date and issues the same statements as before.
+
 ## [2.16.0] - 2026-12-07
 
 ### Fixed

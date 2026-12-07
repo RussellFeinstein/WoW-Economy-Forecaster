@@ -17,13 +17,21 @@ Processing steps:
 Archetype mapping:
   ``archetype_id`` is populated via a pre-batch lookup of item_id → archetype_id
   from the ``items`` table.  Items without an archetype assignment remain NULL.
+
+One date as of itself (issue #178):
+  ``run(as_of=D)`` normalizes only the unprocessed rows observed on UTC date D,
+  against the rollups of the window before D and never D itself or a later
+  day.  The salvage uses it to normalize old days inside a database whose
+  rollups already run on past them; a wall-clock baseline would screen an
+  October price against December.  With no ``as_of`` every statement this
+  stage issues is the one it issued before that path existed.
 """
 
 from __future__ import annotations
 
 import logging
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 
 from wow_forecaster.models.market import NormalizedMarketObservation
 from wow_forecaster.models.meta import RunMetadata
@@ -41,11 +49,23 @@ class NormalizeStage(PipelineStage):
 
     stage_name = "normalize"
 
-    def _execute(self, run: RunMetadata, **kwargs) -> int:
-        """Normalize all pending raw market observations.
+    def _execute(
+        self,
+        run: RunMetadata,
+        *,
+        as_of: date | None = None,
+        **kwargs,
+    ) -> int:
+        """Normalize pending raw market observations.
 
         Args:
             run: In-progress :class:`RunMetadata` (mutable, unused here).
+            as_of: Normalize one UTC date as of itself (issue #178).  Only
+                that date's unprocessed rows are read, the baseline is the
+                ``normalize_rolling_days`` days before the date and never the
+                date itself or a later one, and rollup freshness is judged at
+                the date's last instant.  A ``datetime`` is read as its date.
+                ``None`` normalizes everything pending against the wall clock.
 
         Returns:
             Total number of normalized rows written.
@@ -56,6 +76,17 @@ class NormalizeStage(PipelineStage):
         z_threshold = self.config.pipeline.outlier_z_threshold
         rolling_days = self.config.pipeline.normalize_rolling_days
 
+        # A datetime's str() matches no stored date, so it is cut to its date
+        # here and only date.isoformat() is ever bound.
+        if isinstance(as_of, datetime):
+            as_of = as_of.date()
+        if as_of is None:
+            bounds: tuple[str, str] | None = None
+            clock: datetime | None = None
+        else:
+            bounds = (as_of.isoformat(), (as_of + timedelta(days=1)).isoformat())
+            clock = datetime.combine(as_of, time.max, tzinfo=UTC)
+
         total_normalized = 0
         total_processed  = 0
 
@@ -65,9 +96,7 @@ class NormalizeStage(PipelineStage):
             busy_timeout_ms=self.config.database.busy_timeout_ms,
         ) as conn:
             # Count pending rows upfront for X/Y progress reporting.
-            total_pending = conn.execute(
-                "SELECT COUNT(*) FROM market_observations_raw WHERE is_processed = 0;"
-            ).fetchone()[0]
+            total_pending = _count_pending(conn, bounds)
 
             if total_pending == 0:
                 logger.info("NormalizeStage: no unprocessed raw observations found.")
@@ -79,17 +108,15 @@ class NormalizeStage(PipelineStage):
             # Previously these were re-fetched per batch (~N_batches queries).
             # The 30-day rolling window dwarfs what one ingest run adds, so a single
             # pre-fetch produces effectively identical baselines for every batch.
-            pending_meta = conn.execute(
-                "SELECT DISTINCT item_id, realm_slug "
-                "FROM market_observations_raw WHERE is_processed = 0;"
-            ).fetchall()
+            pending_meta = _pending_pairs(conn, bounds)
             pending_item_ids   = {row["item_id"]   for row in pending_meta}
             pending_realm_slugs = {row["realm_slug"] for row in pending_meta}
 
             rolling_stats = _fetch_rolling_stats(
-                conn, pending_item_ids, pending_realm_slugs, rolling_days
+                conn, pending_item_ids, pending_realm_slugs, rolling_days,
+                now=clock, before=as_of,
             )
-            _check_rollup_freshness(conn, pending_realm_slugs)
+            _check_rollup_freshness(conn, pending_realm_slugs, now=clock)
             archetype_map = _fetch_archetype_map(conn, pending_item_ids)
 
             logger.info(
@@ -98,22 +125,13 @@ class NormalizeStage(PipelineStage):
                 len(rolling_stats), len(archetype_map),
             )
 
+            last_obs_id = 0
             while True:
-                batch = conn.execute(
-                    """
-                    SELECT obs_id, item_id, realm_slug, faction, observed_at,
-                           source, min_buyout_raw, market_value_raw,
-                           historical_value_raw, quantity_listed, num_auctions
-                    FROM market_observations_raw
-                    WHERE is_processed = 0
-                    ORDER BY obs_id
-                    LIMIT ?;
-                    """,
-                    (batch_size,),
-                ).fetchall()
+                batch = _read_batch(conn, bounds, last_obs_id, batch_size)
 
                 if not batch:
                     break
+                last_obs_id = batch[-1]["obs_id"]
 
                 normalized_rows, obs_ids = _normalize_batch(
                     batch, z_threshold, rolling_stats, archetype_map
@@ -163,6 +181,93 @@ class NormalizeStage(PipelineStage):
         return total_normalized
 
 
+# ── Pending reads ──────────────────────────────────────────────────────────────
+
+# The three reads of a run over everything pending.  Their text is what ran
+# before the as_of path existed, and a run with no as_of must keep issuing
+# exactly these.
+_PENDING_COUNT_SQL = (
+    "SELECT COUNT(*) FROM market_observations_raw WHERE is_processed = 0;"
+)
+_PENDING_PAIRS_SQL = (
+    "SELECT DISTINCT item_id, realm_slug "
+    "FROM market_observations_raw WHERE is_processed = 0;"
+)
+_PENDING_BATCH_SQL = """
+                    SELECT obs_id, item_id, realm_slug, faction, observed_at,
+                           source, min_buyout_raw, market_value_raw,
+                           historical_value_raw, quantity_listed, num_auctions
+                    FROM market_observations_raw
+                    WHERE is_processed = 0
+                    ORDER BY obs_id
+                    LIMIT ?;
+                    """
+
+# The same reads held to one UTC date.  observed_at is compared bare against
+# plain YYYY-MM-DD bounds, which sort correctly against both stored timestamp
+# shapes; wrapping it in DATE() would cost the index.
+_SCOPED_COUNT_SQL = (
+    "SELECT COUNT(*) FROM market_observations_raw "
+    "WHERE is_processed = 0 AND observed_at >= ? AND observed_at < ?;"
+)
+_SCOPED_PAIRS_SQL = (
+    "SELECT DISTINCT item_id, realm_slug FROM market_observations_raw "
+    "WHERE is_processed = 0 AND observed_at >= ? AND observed_at < ?;"
+)
+# Pages by key.  Rows of other dates can sit unprocessed beside the date being
+# normalized (a failed drain leaves them), and they never leave the partial
+# index this reads.  Without ``obs_id > ?`` every batch would walk past all of
+# them again from the start; with it each one is passed once.
+_SCOPED_BATCH_SQL = """
+    SELECT obs_id, item_id, realm_slug, faction, observed_at,
+           source, min_buyout_raw, market_value_raw,
+           historical_value_raw, quantity_listed, num_auctions
+    FROM market_observations_raw
+    WHERE is_processed = 0
+      AND obs_id > ?
+      AND observed_at >= ?
+      AND observed_at <  ?
+    ORDER BY obs_id
+    LIMIT ?;
+"""
+
+
+def _count_pending(
+    conn: sqlite3.Connection, bounds: tuple[str, str] | None
+) -> int:
+    """Unprocessed raw rows, in the whole table or inside ``bounds``."""
+    if bounds is None:
+        return conn.execute(_PENDING_COUNT_SQL).fetchone()[0]
+    return conn.execute(_SCOPED_COUNT_SQL, bounds).fetchone()[0]
+
+
+def _pending_pairs(
+    conn: sqlite3.Connection, bounds: tuple[str, str] | None
+) -> list[sqlite3.Row]:
+    """Distinct ``(item_id, realm_slug)`` among the unprocessed rows."""
+    if bounds is None:
+        return conn.execute(_PENDING_PAIRS_SQL).fetchall()
+    return conn.execute(_SCOPED_PAIRS_SQL, bounds).fetchall()
+
+
+def _read_batch(
+    conn: sqlite3.Connection,
+    bounds: tuple[str, str] | None,
+    after_obs_id: int,
+    batch_size: int,
+) -> list[sqlite3.Row]:
+    """The next batch of unprocessed rows, lowest ``obs_id`` first.
+
+    The unscoped read needs no key: every row it returns is marked processed
+    before the next call, so the lowest unprocessed id always moves on.
+    """
+    if bounds is None:
+        return conn.execute(_PENDING_BATCH_SQL, (batch_size,)).fetchall()
+    return conn.execute(
+        _SCOPED_BATCH_SQL, (after_obs_id, *bounds, batch_size)
+    ).fetchall()
+
+
 # ── Processing helpers ─────────────────────────────────────────────────────────
 
 # Minimum historical observations required to use rolling stats instead of
@@ -182,17 +287,27 @@ _ROLLING_STATS_SQL = """
                SUM(obs_count)                                            AS n
         FROM daily_rollup_item
         WHERE item_id IN ({placeholders})
-          AND obs_date >= ?
+          AND obs_date >= ?{upper_bound}
         GROUP BY item_id, realm_slug
         HAVING SUM(obs_count) >= {min_obs};
 """
 
+# Appended to the lower bound when a caller passes ``before``.  It sits in a
+# slot at the end of that line so the statement without it is unchanged.
+_ROLLING_STATS_UPPER_BOUND = """
+          AND obs_date <  ?"""
 
-def _rolling_stats_sql(n_items: int) -> str:
-    """Return the baseline query for an ``item_id IN (...)`` list of ``n_items``."""
+
+def _rolling_stats_sql(n_items: int, *, bounded: bool = False) -> str:
+    """Return the baseline query for an ``item_id IN (...)`` list of ``n_items``.
+
+    ``bounded`` adds an exclusive upper bound on ``obs_date``, bound after the
+    lower one.
+    """
     return _ROLLING_STATS_SQL.format(
         placeholders=",".join("?" for _ in range(n_items)),
         min_obs=_MIN_ROLLING_OBS,
+        upper_bound=_ROLLING_STATS_UPPER_BOUND if bounded else "",
     )
 
 
@@ -202,6 +317,8 @@ def _fetch_rolling_stats(
     realm_slugs: set[str],
     window_days: int,
     now: datetime | None = None,
+    *,
+    before: date | None = None,
 ) -> dict[tuple[int, str], tuple[float, float]]:
     """Fetch rolling mean and std from the daily item rollups for a set of items.
 
@@ -227,6 +344,12 @@ def _fetch_rolling_stats(
         window_days: How many calendar days of history to include.
         now:         Reference clock for the window (default: current UTC time).
                      Injectable so tests are deterministic at any wall-clock time.
+        before:      Exclusive upper bound on the rollup date (issue #178).
+                     Given, the baseline never reads that date or a later one,
+                     so a day normalized long after the fact is screened
+                     against the days before it.  Separate from ``now``: a
+                     clock alone moves the window's start and leaves its end
+                     open.
 
     Returns:
         Mapping of ``(item_id, realm_slug)`` → ``(mean_price, std_price)``.
@@ -240,9 +363,15 @@ def _fetch_rolling_stats(
         now = utcnow()
     cutoff = (now - timedelta(days=window_days)).date().isoformat()
 
+    params: tuple = (*item_ids, cutoff)
+    if before is not None:
+        if isinstance(before, datetime):
+            before = before.date()
+        params = (*params, before.isoformat())
+
     rows = conn.execute(
-        _rolling_stats_sql(len(item_ids)),
-        (*item_ids, cutoff),
+        _rolling_stats_sql(len(item_ids), bounded=before is not None),
+        params,
     ).fetchall()
 
     result: dict[tuple[int, str], tuple[float, float]] = {}
