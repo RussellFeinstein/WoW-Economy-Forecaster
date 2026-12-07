@@ -57,6 +57,39 @@ forgotten column silently drops data, and restore becomes a typed re-import
 project at the worst possible time. Human-readable exports already exist via
 `export-bi-bundle` for the cases that want them.
 
+### Copy: row by row, so index damage stays behind (issue #176)
+
+Each table's data is copied with `INSERT INTO main.t SELECT * FROM src.t ORDER BY
+rowid`, and the `ORDER BY` is what matters. Without it, SQLite runs the statement
+as a transfer: into an empty table of the same shape it copies the source's table
+and index b-trees record for record instead of building the indexes from the
+rows. The explicit indexes are created after the copy and were always rebuilt,
+but the index behind a UNIQUE constraint is created with its table, so the
+transfer copied it. On 2026-10-12 that index on `daily_rollup_item` lost five
+entries on rex-desktop, every backup from then on carried the damage, and the
+verification workflow below failed every night from that day (#175). With the
+transfer ruled out, every index in the backup is built from the copied rows.
+
+Two consequences:
+
+- A table without an `INTEGER PRIMARY KEY` gets new rowids in the backup,
+  numbered in the source's rowid order. The values do not change, but a rowid
+  read from the live database does not carry over to a restored file.
+- A source holding two rows for one key fails the build, naming the table, and
+  leaves no file. A damaged index allows that state: the upsert cannot find the
+  first row through it, so it inserts a second. Leave one row of each such key
+  out with `--skip-row TABLE:ROWID` (repeatable), for example
+  `wowfc backup-durable-db --skip-row daily_rollup_item:1038832`. The table must
+  be one the backup copies and the rowid must exist, or the build refuses before
+  copying anything, and the command prints the rows it skipped. Find the pair
+  with a scan that does not read the damaged index, and keep the row the upsert
+  has been updating (the newer `updated_at`):
+
+  ```sql
+  SELECT rowid, * FROM daily_rollup_item NOT INDEXED
+  WHERE item_id = ? AND realm_slug = ? AND obs_date = ?;
+  ```
+
 ### Storage: a separate bucket, its own retention
 
 The `.db.gz` goes to its own private R2 bucket, separate from the transient
@@ -202,6 +235,9 @@ is copied, so migrations do not re-run against an already-current schema.
 
 - A build, gzip, or upload failure exits non-zero, so Task Scheduler records the
   failure on `WoWForecaster-Backup`.
+- A source row that breaks its own table's constraints (a duplicate key behind a
+  damaged index) fails the build with the table named and no file written; see
+  the copy section above for `--skip-row`.
 - The local `.db.gz` is written and old copies pruned before the upload runs, so a
   failed upload still leaves a good local backup.
 - `check-data-health --backup-stale-hours 30` (run by `run_healthcheck.bat`)

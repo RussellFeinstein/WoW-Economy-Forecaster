@@ -354,7 +354,7 @@ design and restore steps.
 ```bash
 # Build a local .db.gz and upload to the R2 backup bucket
 wow-forecaster backup-durable-db       [--output-dir PATH] [--upload/--no-upload] \
-                                       [--keep-local N]
+                                       [--keep-local N] [--skip-row TABLE:ROWID ...]
 ```
 
 **Setup (one time, on the machine that runs backups):**
