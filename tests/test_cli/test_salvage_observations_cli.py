@@ -16,6 +16,10 @@ from typer.testing import CliRunner
 
 from tests.test_ingestion.salvage_helpers import (
     add_capture,
+    add_damaged_row,
+    add_history,
+    add_ledger,
+    add_rows,
     day,
     hour_key,
     hours_held,
@@ -80,6 +84,15 @@ class TestOptionErrors:
         assert "[ERROR]" in result.output
         assert "does not exist" in result.output
 
+    def test_a_source_with_no_rows_and_no_since_is_refused_by_name(self, pair):
+        source, target = pair
+
+        result = _invoke(target, "--from-db", str(source), "--until", day(1).isoformat())
+
+        assert result.exit_code == 1, result.output
+        assert "[ERROR]" in result.output
+        assert "pass --since" in result.output
+
 
 class TestRuns:
     def test_a_clean_run_prints_its_dates_and_exits_zero(self, pair):
@@ -133,7 +146,80 @@ class TestRuns:
         assert result.exit_code == 0, result.output
         assert hours_held(target) == {}
         assert "[DRY RUN] No data written." in result.output
-        assert day(0).isoformat() in result.output
+        assert f"{day(0).isoformat()}  would copy 1 hour" in result.output
+
+    def test_a_dry_run_that_lists_an_hour_to_review_exits_one(self, pair):
+        source, target = pair
+        add_rows(source, hour_key(0, 5), [100.0, 101.0])        # no capture on record
+        add_capture(source, hour_key(0, 6), [100.0, 101.0])
+
+        result = _invoke(target, *_range(source), "--dry-run")
+
+        assert result.exit_code == 1, result.output
+        assert "dry run found 1 hour to review" in result.output
+        assert "[DRY RUN] No data written." in result.output
+        assert hours_held(target) == {}
+
+    def test_the_summary_counts_the_hours_read(self, pair):
+        source, target = pair
+        key = hour_key(0, 5)
+        add_ledger(source, key, count=2)
+        add_rows(source, key, [100.0, 101.0], item_id=9999)   # every row is refused
+
+        result = _invoke(target, *_range(source))
+
+        assert "Hours compared   : 1 of 1 read" in result.output
+        assert result.exit_code == 1, result.output
+
+    def test_a_stopped_run_prints_the_rows_it_left(self, pair, monkeypatch):
+        from wow_forecaster.pipeline.normalize import NormalizeStage
+
+        source, target = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+
+        def no_normalize(self, **kwargs):
+            raise RuntimeError("normalize is down")
+
+        monkeypatch.setattr(NormalizeStage, "run", no_normalize)
+
+        result = _invoke(target, *_range(source))
+
+        assert "Unprocessed left : 2 rows" in result.output
+        assert "salvage-observations stopped: normalize is down" in result.output
+        assert result.exit_code == 1, result.output
+
+    def test_a_thin_rollup_is_named_on_its_date(self, pair):
+        source, target = pair
+        add_history(target, 0, [100.0])
+        add_capture(source, hour_key(0, 5), [100.0 + n / 100 for n in range(200)])
+
+        result = _invoke(target, *_range(source))
+
+        assert "not skipped: its rollup holds 1 row against 200 on record" in result.output
+        assert hours_held(target) == {hour_key(0, 5): 200}
+
+    def test_rows_dropped_after_copy_are_listed(self, pair):
+        source, target = pair
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0])
+        add_rows(target, key, [100.0, 101.0])
+        add_damaged_row(target, key, faction="neutrah")
+
+        result = _invoke(target, *_range(source))
+
+        assert "dropped after copy 1 (unknown faction 1)" in result.output
+        assert "salvage-observations finished with 1 row dropped after copy" in result.output
+        assert result.exit_code == 1, result.output
+
+    def test_since_standing_in_is_said_under_the_range(self, pair):
+        source, target = pair
+        add_ledger(source, hour_key(0, 7), count=4)
+
+        result = _invoke(target, *_range(source))
+
+        assert "--since is taken as the start" in result.output
+        assert f"{hour_key(0, 7)} missing" in result.output
+        assert result.exit_code == 1, result.output
 
     def test_limit_days_reports_the_dates_left(self, pair):
         source, target = pair

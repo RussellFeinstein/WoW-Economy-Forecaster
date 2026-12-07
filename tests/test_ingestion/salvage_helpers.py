@@ -95,9 +95,18 @@ def make_pair(root: Path) -> tuple[Path, Path]:
 
 
 def config_for(target: Path):
-    from wow_forecaster.config import AppConfig, DatabaseConfig
+    """An app config pointed at ``target``.
 
-    return AppConfig(database=DatabaseConfig(db_path=str(target)))
+    The lock wait is zero. Nothing in these tests contends for the lock, and a
+    run that wrongly takes one held by someone else then fails at once
+    instead of waiting out the 900 s default.
+    """
+    from wow_forecaster.config import AppConfig, CloudSyncConfig, DatabaseConfig
+
+    return AppConfig(
+        database=DatabaseConfig(db_path=str(target)),
+        cloud_sync=CloudSyncConfig(lock_wait_seconds=0.0),
+    )
 
 
 def side_files(path: Path) -> list[str]:
@@ -115,18 +124,22 @@ def journal_mode(path: Path) -> str:
 
 # ── Seeding ───────────────────────────────────────────────────────────────────
 
-def add_ledger(path: Path, key: str, *, count: int, status: str = "success") -> int:
+def add_ledger(
+    path: Path, key: str, *, count: int, status: str = "success", stage: str = "ingest"
+) -> int:
     """The run row and ledger row one hourly ingest leaves for hour ``key``.
 
     ``status="started"`` with ``count=0`` is a run killed before it wrote its
     count: the run row is inserted at zero before the fetch.
+    ``stage="sync_snapshots"`` is the ledger row a drain writes: same source,
+    and a run whose count covers every hour that call drained.
     """
     conn = sqlite3.connect(str(path))
     cursor = conn.execute(
         "INSERT INTO run_metadata "
         "(run_slug, pipeline_stage, status, config_snapshot, rows_processed, started_at) "
-        "VALUES (?, 'ingest', ?, '{}', ?, ?);",
-        (f"ingest-{key}-{next(_run_numbers)}", status, count, stamp(key)),
+        "VALUES (?, ?, ?, '{}', ?, ?);",
+        (f"{stage}-{key}-{next(_run_numbers)}", stage, status, count, stamp(key)),
     )
     run_id = cursor.lastrowid
     conn.execute(
@@ -180,6 +193,43 @@ def add_capture(
     """One capture: its ledger and run rows, and its raw rows."""
     add_ledger(path, key, count=len(prices) if count is None else count, status=status)
     return add_rows(path, key, prices, item_id=item_id, processed=processed)
+
+
+_RAW_NAMES = (
+    "item_id", "realm_slug", "faction", "observed_at", "source", "min_buyout_raw",
+    "quantity_listed", "num_auctions", "raw_json", "ingested_at", "is_processed",
+)
+
+
+def add_damaged_row(
+    path: Path, key: str, *, undecodable: str | None = None, **changes
+) -> int:
+    """One unprocessed raw row in hour ``key`` with some values changed.
+
+    ``changes`` replaces columns of an intact row priced at 100 gold.
+    ``undecodable`` names a text column to hold one byte that is not UTF-8,
+    which only a ``CAST`` can store as text.
+    """
+    moment = stamp(key)
+    values = dict(
+        zip(
+            _RAW_NAMES,
+            (1001, "us", "neutral", moment, "blizzard_api", 1_000_000, 5, 1,
+             '{"id":1}', moment, 0),
+            strict=True,
+        )
+    )
+    values.update(changes)
+    marks = ["?"] * len(_RAW_NAMES)
+    if undecodable is not None:
+        marks[_RAW_NAMES.index(undecodable)] = "CAST(? AS TEXT)"
+        values[undecodable] = bytes([255])
+    sql = RAW_INSERT[: RAW_INSERT.index("VALUES")] + f"VALUES ({', '.join(marks)});"
+    conn = sqlite3.connect(str(path))
+    cursor = conn.execute(sql, tuple(values[name] for name in _RAW_NAMES))
+    conn.commit()
+    conn.close()
+    return cursor.lastrowid
 
 
 def add_history(
@@ -355,7 +405,21 @@ def end_state(path: Path) -> dict[str, list]:
 # ── Damage ────────────────────────────────────────────────────────────────────
 
 def garble_table_root_page(path: Path, table: str) -> None:
-    """Overwrite the start of one table's root page with garbage.
+    """Overwrite the start of one table's root page with garbage."""
+    _garble_root_page(path, "table", table)
+
+
+def garble_index_root_page(path: Path, index: str) -> None:
+    """Overwrite the start of one index's root page with garbage.
+
+    Every read that goes through the index then raises, and reads that stay
+    in the table do not.
+    """
+    _garble_root_page(path, "index", index)
+
+
+def _garble_root_page(path: Path, kind: str, name: str) -> None:
+    """Garble the root page of one table or index.
 
     The page is named from ``sqlite_master``, never by a byte offset into the
     file: an offset is a schema-shape dependency in disguise.
@@ -363,8 +427,8 @@ def garble_table_root_page(path: Path, table: str) -> None:
     conn = sqlite3.connect(str(path))
     try:
         rootpage = conn.execute(
-            "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = ?;",
-            (table,),
+            "SELECT rootpage FROM sqlite_master WHERE type = ? AND name = ?;",
+            (kind, name),
         ).fetchone()[0]
         page_size = conn.execute("PRAGMA page_size;").fetchone()[0]
     finally:

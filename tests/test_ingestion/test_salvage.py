@@ -24,6 +24,7 @@ from tests.test_ingestion.salvage_helpers import (
     ITEMS,
     RAW_INSERT,
     add_capture,
+    add_damaged_row,
     add_history,
     add_ledger,
     add_rows,
@@ -33,6 +34,7 @@ from tests.test_ingestion.salvage_helpers import (
     delete_rows,
     end_state,
     gap_state,
+    garble_index_root_page,
     garble_table_root_page,
     hour_key,
     hours_held,
@@ -210,6 +212,36 @@ class TestSkippedDates:
         assert result.dates[0].skipped is False
 
 
+class TestThinRollups:
+    """One stray rollup row is the shape of #165, not a date already salvaged."""
+
+    def test_one_stray_rollup_row_does_not_skip_the_date(self, pair):
+        source, target = pair
+        add_history(target, 0, [100.0])            # a rollup of one row and no raw rows
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0 + n / 100 for n in range(200)])
+
+        result = _salvage(pair)
+
+        assert hours_held(target) == {key: 200}
+        date_result = result.dates[0]
+        assert date_result.skipped is False
+        assert date_result.thin_rollup == (1, 200)
+        assert gap_state(target) == "level"
+
+    def test_a_date_with_no_counted_hour_is_not_skipped(self, pair):
+        """With no count on record there is nothing to hold the rollup against."""
+        source, target = pair
+        add_history(target, 0, [100.0] * 6)
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0], status="started", count=0)
+
+        result = _salvage(pair)
+
+        assert hours_held(target) == {key: 2}
+        assert result.dates[0].skipped is False
+
+
 # ── The row check ─────────────────────────────────────────────────────────────
 
 _INTACT = {
@@ -247,6 +279,8 @@ _DAMAGE = [
     ({"observed_at": "2026-03-15T05:1x:00+00:00"}, "unparseable date"),
     ({"observed_at": "2026-03-15T09:16:23+00:00"}, "date outside the hour"),
     ({"observed_at": "2027-03-15T05:16:23+00:00"}, "date outside the hour"),
+    ({"observed_at": "2026-03-15T05:16:23+08:00"}, "date not in UTC"),
+    ({"observed_at": "2026-03-15T05:16:23.123456-00:30"}, "date not in UTC"),
     ({"item_id": 9999}, "unknown item"),
 ]
 
@@ -281,6 +315,18 @@ class TestRowCheck:
         assert check(
             min_buyout_raw=None, quantity_listed=None, num_auctions=None, raw_json=None
         ) is None
+
+    @pytest.mark.parametrize(
+        "moment",
+        [
+            "2026-03-15T05:16:23.123456+00:00",
+            "2026-03-15T05:16:23Z",
+            "2026-03-15T05:16:23",
+            "2026-03-15T05:16:23-00:00",
+        ],
+    )
+    def test_a_utc_date_passes_in_every_shape_it_is_stored_in(self, check, moment):
+        assert check(observed_at=moment) is None
 
     def test_the_copied_columns_are_every_column_but_two(self, pair):
         conn = sqlite3.connect(str(pair[1]))
@@ -383,6 +429,83 @@ class TestDamagedRows:
         assert hours[five].outcome == "mismatch"
         assert result.exit_code == 1
 
+    def test_a_date_with_another_offset_leaves_the_day_before_alone(self, pair):
+        """05:16+08:00 sorts inside hour 05 as text and is 21:16 the day before.
+
+        The rollup groups by ``DATE(observed_at)``, which converts to UTC, so
+        a row like that would be written over its item's rollup row for the
+        day before. One bit turns ``+00:00`` into ``+08:00``.
+        """
+        source, target = pair
+        add_history(target, -1, [100.0, 100.0, 100.0])
+        before = rollup_rows(target)
+        key = hour_key(0, 5)
+        add_ledger(source, key, count=3)
+        add_rows(source, key, [100.0, 100.0])
+        add_damaged_row(source, key, observed_at=f"{key}:16:23.123456+08:00")
+
+        result = _salvage(pair)
+
+        day_before = [row for row in rollup_rows(target) if day(-1).isoformat() in row]
+        assert day_before == before
+        assert _hours(result)[key].rejected == {"date not in UTC": 1}
+        assert hours_held(target) == {key: 2}
+
+
+class TestDamageInTheNewFile:
+    """This box can damage a row on its way in, and normalize names no row.
+
+    The hour is already held, so a rerun cannot recopy it: without a way past
+    the row, every rerun stops at the same date.
+    """
+
+    @pytest.mark.parametrize(
+        ("damage", "reason"),
+        [
+            ({"faction": "neutrah"}, "unknown faction"),
+            ({"undecodable": "faction"}, "wrong type"),
+            ({"min_buyout_raw": -5}, "negative value"),
+        ],
+    )
+    def test_a_row_damaged_in_the_new_file_is_dropped_and_the_run_goes_on(
+        self, pair, damage, reason
+    ):
+        source, target = pair
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0])
+        add_rows(target, key, [100.0, 101.0])       # the hour as an earlier run copied it
+        add_damaged_row(target, key, **damage)      # and one row that changed afterwards
+
+        result = _salvage(pair)
+
+        assert result.stopped is None
+        assert result.dates[0].dropped == {reason: 1}
+        assert hours_held(target) == {key: 2}
+        assert unprocessed_count(target) == 0
+        assert gap_state(target) == "level"
+        assert result.exit_code == 1
+
+    def test_a_normalize_failure_with_sound_rows_still_stops(self, pair, monkeypatch):
+        from wow_forecaster.pipeline.normalize import NormalizeStage
+
+        source, target = pair
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0])
+        calls: list[object] = []
+
+        def no_normalize(self, **kwargs):
+            calls.append(kwargs.get("as_of"))
+            raise RuntimeError("normalize is down")
+
+        monkeypatch.setattr(NormalizeStage, "run", no_normalize)
+
+        result = _salvage(pair)
+
+        assert "normalize is down" in result.stopped
+        assert hours_held(target) == {key: 2}
+        assert unprocessed_count(target) == 2
+        assert calls == [day(0)]
+
 
 # ── Captures and counts ───────────────────────────────────────────────────────
 
@@ -465,6 +588,178 @@ class TestCounts:
         assert result.hours_compared == 2
         assert result.rows_copied == 6
 
+    def test_rejected_rows_in_an_unverified_hour_need_review(self, pair):
+        source, target = pair
+        five, six = hour_key(0, 5), hour_key(0, 6)
+        add_capture(source, five, [100.0, 101.0], status="started", count=0)
+        add_damaged_row(source, five, faction="neutrah")
+        add_capture(source, six, [100.0, 101.0])
+
+        result = _salvage(pair)
+
+        hour = _hours(result)[five]
+        assert hour.outcome == "short"
+        assert hour.rejected == {"unknown faction": 1}
+        assert hour.reference is None
+        assert result.exit_code == 1
+        assert hours_held(target) == {five: 2, six: 2}
+
+    def test_an_unfinished_capture_that_neither_file_holds_is_missing(self, pair):
+        """The ledger row is written with the rows, so a capture with no rows lost them."""
+        source, _ = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        add_ledger(source, hour_key(0, 7), count=0, status="started")
+
+        result = _salvage(pair)
+
+        assert _outcomes(result).get(hour_key(0, 7)) == "missing"
+        assert _hours(result)[hour_key(0, 7)].reference is None
+        assert result.exit_code == 1
+
+    def test_a_finished_capture_of_zero_rows_is_not_missing(self, pair):
+        source, _ = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        add_ledger(source, hour_key(0, 7), count=0)
+
+        result = _salvage(pair)
+
+        assert hour_key(0, 7) not in _outcomes(result)
+        assert result.exit_code == 0
+
+    def test_a_drain_run_gives_no_count(self, pair):
+        """A drain run's total covers every hour that call drained, so it is no hour's count."""
+        source, target = pair
+        five, six = hour_key(0, 5), hour_key(0, 6)
+        add_ledger(source, five, count=50, stage="sync_snapshots")
+        add_rows(source, five, [100.0, 101.0])
+        add_capture(source, six, [100.0, 101.0])
+
+        result = _salvage(pair)
+
+        hour = _hours(result)[five]
+        assert (hour.outcome, hour.reference) == ("unverified", None)
+        assert hours_held(target) == {five: 2, six: 2}
+        assert result.exit_code == 0
+
+
+class TestOldestRow:
+    """When the oldest row cannot be established, ``--since`` stands in for it."""
+
+    @staticmethod
+    def _unreadable(source: Path) -> None:
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        garble_index_root_page(source, "idx_obs_raw_observed")
+        conn = _mod().open_source(source)
+        try:
+            # The fixture's own claim, so the tests on it cannot go vacuous.
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(
+                    "SELECT MIN(observed_at) FROM market_observations_raw;"
+                ).fetchone()
+        finally:
+            conn.close()
+
+    def test_an_unreadable_oldest_row_is_refused_without_since(self, pair):
+        source, target = pair
+        mod = _mod()
+        self._unreadable(source)
+
+        with pytest.raises(mod.SalvageRefusedError, match="pass --since"):
+            mod.salvage_observations(
+                config_for(target), from_db=str(source), until=day(1), db_path=str(target)
+            )
+
+        assert run_rows(target, STAGE) == []
+
+    def test_since_stands_in_for_an_unreadable_oldest_row(self, pair):
+        source, target = pair
+        self._unreadable(source)
+
+        result = _salvage(pair)
+
+        outcomes = _outcomes(result)
+        assert len(outcomes) == 24
+        assert set(outcomes.values()) == {"raising"}
+        assert result.stopped is None
+        assert "--since is taken as the start" in result.start_note
+        assert hours_held(target) == {}
+        assert result.exit_code == 1
+
+    def test_an_empty_source_is_refused_without_since(self, pair):
+        source, target = pair
+        mod = _mod()
+
+        with pytest.raises(mod.SalvageRefusedError, match="pass --since"):
+            mod.salvage_observations(
+                config_for(target), from_db=str(source), until=day(1), db_path=str(target)
+            )
+
+        assert run_rows(target, STAGE) == []
+
+    def test_since_stands_in_for_an_empty_source(self, pair):
+        source, _ = pair
+        add_ledger(source, hour_key(0, 7), count=4)
+
+        result = _salvage(pair)
+
+        assert _outcomes(result).get(hour_key(0, 7)) == "missing"
+        assert "--since is taken as the start" in result.start_note
+        assert result.exit_code == 1
+
+
+class TestStoppedRunsReport:
+    """The crash path in #175 reads the unprocessed count off a stopped run."""
+
+    @staticmethod
+    def _no_normalize(monkeypatch) -> None:
+        from wow_forecaster.pipeline.normalize import NormalizeStage
+
+        def no_normalize(self, **kwargs):
+            raise RuntimeError("normalize is down")
+
+        monkeypatch.setattr(NormalizeStage, "run", no_normalize)
+
+    def test_a_stopped_run_reports_the_rows_it_left(self, pair, monkeypatch):
+        source, _ = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        self._no_normalize(monkeypatch)
+
+        result = _salvage(pair)
+
+        assert result.unprocessed_remaining == 2
+        assert result.unprocessed_span == (day(0).isoformat(), day(0).isoformat())
+        assert "normalize is down" in result.stopped
+
+    def test_a_stop_before_the_first_date_reports_them_too(self, pair, monkeypatch):
+        source, target = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        add_rows(target, hour_key(3, 4), [100.0])      # left by an earlier run
+        monkeypatch.setattr(
+            mod.SalvageObservationsStage, "_persist_run", lambda self, run: None
+        )
+
+        result = _salvage(pair)
+
+        assert result.unprocessed_remaining == 1
+        assert result.stopped is not None
+
+    def test_a_count_that_cannot_be_read_is_not_reported_as_zero(self, pair, monkeypatch):
+        source, _ = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        self._no_normalize(monkeypatch)
+
+        def no_count(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(mod.SalvageObservationsStage, "_read_leftovers", no_count)
+
+        result = _salvage(pair)
+
+        assert result.unprocessed_remaining is None
+        assert "normalize is down" in result.stopped
+
 
 # ── Failures ──────────────────────────────────────────────────────────────────
 
@@ -504,6 +799,26 @@ class TestSourceReadFails:
         assert hours_held(target) == {}
         assert _outcomes(result) == {hour_key(0, 5): "raising", hour_key(0, 6): "raising"}
         assert result.stopped is None
+        assert result.exit_code == 1
+
+    def test_an_allocation_failure_reading_the_source_is_a_raising_hour(self, pair):
+        """SQLite reports an impossible allocation as MemoryError, not as sqlite3.Error."""
+        source, target = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        add_capture(source, hour_key(0, 6), [100.0, 101.0])
+        bad_start = slice_bounds(hour_key(0, 5))[0]
+
+        def reader(conn, columns, start, end, chunk_rows):
+            if start == bad_start:
+                raise MemoryError("out of memory")
+            yield from mod.read_hour(conn, columns, start, end, chunk_rows)
+
+        result = _salvage(pair, reader=reader)
+
+        assert result.stopped is None
+        assert _outcomes(result)[hour_key(0, 5)] == "raising"
+        assert hours_held(target) == {hour_key(0, 6): 2}
         assert result.exit_code == 1
 
 
@@ -554,6 +869,38 @@ class TestDryRun:
         assert side_files(target) == []
         assert result.dry_run is True
         assert _outcomes(result) == {hour_key(0, 5): "would copy"}
+        assert result.exit_code == 0
+
+    def test_a_dry_run_that_lists_an_hour_to_review_exits_one(self, pair):
+        source, target = pair
+        add_rows(source, hour_key(0, 5), [100.0, 101.0])        # no capture on record
+        add_capture(source, hour_key(0, 6), [100.0, 101.0])
+
+        result = _salvage(pair, dry_run=True)
+
+        assert result.exit_code == 1
+        assert _outcomes(result) == {
+            hour_key(0, 5): "no capture", hour_key(0, 6): "would copy",
+        }
+        assert hours_held(target) == {}
+
+    def test_a_dry_run_that_fails_reads_as_stopped(self, pair):
+        source, target = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        garble_index_root_page(target, "idx_obs_raw_observed")
+        conn = sqlite3.connect(str(target))
+        try:
+            # The fixture's own claim: the target's hour probe cannot be read.
+            with pytest.raises(sqlite3.DatabaseError):
+                conn.execute(mod._HOUR_EXISTS_SQL, slice_bounds(hour_key(0, 5))).fetchone()
+        finally:
+            conn.close()
+
+        result = _salvage(pair, dry_run=True)
+
+        assert "malformed" in result.stopped
+        assert result.exit_code == 1
 
     def test_the_source_connection_refuses_writes(self, pair):
         source, _ = pair
@@ -632,6 +979,34 @@ class TestRefusals:
                 since=day(0), until=day(1), db_path=str(target),
             )
 
+        assert run_rows(target, STAGE) == []
+
+    def test_a_source_with_no_index_on_observed_at_is_refused(self, pair):
+        """Without one, every hour probe would scan the whole raw table."""
+        source, target = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        conn = sqlite3.connect(str(source))
+        conn.execute("DROP INDEX idx_obs_raw_observed;")
+        conn.commit()
+        conn.close()
+
+        with pytest.raises(mod.SalvageRefusedError, match="no index on observed_at"):
+            _salvage(pair)
+
+        assert hours_held(target) == {}
+        assert run_rows(target, STAGE) == []
+
+    def test_a_source_with_a_pending_journal_is_refused(self, pair):
+        source, target = pair
+        mod = _mod()
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        Path(str(source) + "-journal").write_bytes(bytes(32))
+
+        with pytest.raises(mod.SalvageRefusedError, match="-journal"):
+            _salvage(pair)
+
+        assert hours_held(target) == {}
         assert run_rows(target, STAGE) == []
 
 
@@ -842,6 +1217,54 @@ class TestReport:
         assert date_result.fully_flagged_items == 1
         assert (date_result.outliers, date_result.non_outliers) == (3, 1)
         assert date_result.outlier_share == pytest.approx(0.75)
+
+    def test_the_flagged_count_names_the_normalized_table_once(self, pair):
+        """The count runs under the lock on every date, so its plan is pinned.
+
+        An earlier form probed the normalized table a second time for every
+        flagged row. For an item with every row flagged that is the square of
+        its rows, on the dates a stale baseline flags most.
+        """
+        _, target = pair
+        sql = _mod()._FULLY_FLAGGED_SQL
+        assert sql.count("market_observations_normalized") == 1
+
+        iso, following = day(0).isoformat(), day(1).isoformat()
+        conn = sqlite3.connect(str(target))
+        try:
+            plan = [
+                row[3]
+                for row in conn.execute("EXPLAIN QUERY PLAN " + sql, ("us", iso, following, iso))
+            ]
+        finally:
+            conn.close()
+        searches = [line for line in plan if line.startswith("SEARCH")]
+        assert len(searches) == 2, plan
+        assert "realm_slug=? AND is_outlier=? AND observed_at>? AND observed_at<?" in searches[0]
+        assert "item_id=? AND realm_slug=? AND obs_date=?" in searches[1]
+        assert not any(line.startswith("SCAN") for line in plan), plan
+
+    def test_an_item_with_many_flagged_rows_counts_once(self, pair):
+        source, target = pair
+        add_history(target, -2, [100.0])
+        add_history(target, -1, [102.0])
+        add_capture(source, hour_key(0, 5), [200.0 + n for n in range(6)])
+
+        result = _salvage(pair)
+
+        assert result.dates[0].fully_flagged_items == 1
+        assert result.dates[0].outliers == 6
+
+    def test_an_hour_with_every_row_rejected_still_counts_as_read(self, pair):
+        source, target = pair
+        key = hour_key(0, 5)
+        add_ledger(source, key, count=2)
+        add_rows(source, key, [100.0, 101.0], item_id=9999)
+
+        result = _salvage(pair)
+
+        assert (result.hours_compared, result.hours_read, result.hours_copied) == (1, 1, 0)
+        assert hours_held(target) == {}
 
     def test_rows_on_a_realm_outside_the_config_are_counted_and_not_rolled_up(self, pair):
         source, target = pair
