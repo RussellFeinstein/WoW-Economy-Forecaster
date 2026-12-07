@@ -219,3 +219,17 @@ class TestImplementedStages:
                 f"{stage_cls.__name__}.stage_name = '{stage_cls.stage_name}' "
                 f"not in VALID_PIPELINE_STAGES = {VALID_PIPELINE_STAGES}"
             )
+
+    def test_the_stages_outside_the_daily_chain_are_valid_too(self):
+        """The drain and the salvage write run rows through the same validator."""
+        import importlib
+
+        from wow_forecaster.models.meta import VALID_PIPELINE_STAGES
+        from wow_forecaster.pipeline.sync_stage import SyncSnapshotsStage
+
+        salvage = importlib.import_module("wow_forecaster.pipeline.salvage_stage")
+        for stage_cls in (SyncSnapshotsStage, salvage.SalvageObservationsStage):
+            assert stage_cls.stage_name in VALID_PIPELINE_STAGES, (
+                f"{stage_cls.__name__}.stage_name = '{stage_cls.stage_name}' "
+                f"not in VALID_PIPELINE_STAGES = {VALID_PIPELINE_STAGES}"
+            )
