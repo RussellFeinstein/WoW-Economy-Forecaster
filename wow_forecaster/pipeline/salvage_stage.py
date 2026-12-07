@@ -12,12 +12,23 @@ trusted:
 - **The source is opened immutable on its own connection, never attached.**
   A plain ``mode=ro`` open leaves ``-shm`` and ``-wal`` beside a WAL file;
   ``immutable=1`` leaves nothing and takes no lock. An immutable open ignores
-  a pending WAL, so a source with a non-empty ``-wal`` is refused.
+  a pending WAL or journal, so a source with a non-empty ``-wal`` or
+  ``-journal`` is refused. So is a source with no index led by
+  ``observed_at``, where every hour probe would scan the table.
 - **Rows are checked one at a time before they are written.** Every row in
   the table was written through ``RawMarketObservation``, so a row that model
   would refuse has changed on disk. A bad row is left out and counted under
   its reason; it does not cost its hour, and it cannot reach normalize, where
-  one such row would stop every later run on the same date.
+  one such row would stop every later run on the same date. A date has to be
+  in UTC as well as inside its hour: the rollup groups by
+  ``DATE(observed_at)``, which converts an offset, so 05:16+08:00 would be
+  rolled up under the day before.
+- **The same check runs on the target's rows if normalize fails on a date.**
+  This machine can damage a row on its way into the new file, normalize names
+  no row when it raises, and the hour is held by then, so a rerun would stop
+  at the same date every time. The date's unprocessed rows are read back
+  through the check, the ones that fail are deleted and counted as dropped
+  after copy, and normalize runs once more.
 - **An hour is copied only with a capture on record.** Ingest commits the
   ledger row and the rows in one transaction, so rows in an hour with no
   ``blizzard_api`` success row were not captured in that hour. This is what
@@ -28,14 +39,17 @@ trusted:
   target stops the run: the recovery wants an integrity check before another
   write.
 - **Counts are checked against the ledger.** The reference is
-  ``rows_processed`` of the finished ingest runs that captured the hour.
+  ``rows_processed`` of the finished ingest runs that captured the hour. A
+  drain run's total covers every hour that call drained, so it is no hour's
+  count.
 
 Per UTC date, oldest first, under the hourly lock for that date only: probe
 the 24 hour slices on both files, copy what the target is missing, normalize
 the date as of itself, and write its rollups when they are behind. A date
-with a rollup and no raw rows is skipped, which is what makes a rerun after
-the prune free. A stop at any point is finished by running the same command
-again.
+with no raw rows and a rollup is skipped, which is what makes a rerun after
+the prune free; the rollup has to hold at least a hundredth of the rows the
+ledger recorded for the date, because one stray rollup row is not a salvaged
+date. A stop at any point is finished by running the same command again.
 """
 
 from __future__ import annotations
@@ -64,6 +78,16 @@ LOCK_OWNER = "salvage-observations"
 RAW_TABLE = "market_observations_raw"
 LEDGER_SOURCE = "blizzard_api"
 
+# The stage whose finished runs give an hour its count. A drain writes ledger
+# rows under the same source, and its run's count covers many hours.
+COUNTING_STAGE = "ingest"
+
+# A date with no raw rows is taken as already salvaged only when its rollup
+# holds at least one row for every this many the ledger recorded for it. The
+# two cases it separates are orders of magnitude apart: a salvaged date's
+# rollup holds most of its rows, and a stray rollup row holds one item's.
+THIN_ROLLUP_FACTOR = 100
+
 # Rows fetched from the source per round trip. An hour is about 250K rows with
 # its JSON, so a whole hour is never held in memory at once.
 DEFAULT_CHUNK_ROWS = 10_000
@@ -76,6 +100,7 @@ REJECT_SOURCE = "unknown source"
 REJECT_NEGATIVE = "negative value"
 REJECT_HOUR = "date outside the hour"
 REJECT_DATE = "unparseable date"
+REJECT_OFFSET = "date not in UTC"
 REJECT_ITEM = "unknown item"
 
 # What became of an hour.
@@ -112,11 +137,14 @@ _PENDING_ON_DATE_SQL = (
     "WHERE is_processed = 0 AND observed_at >= ? AND observed_at < ?);"
 )
 _OLDEST_ROW_SQL = f"SELECT MIN(observed_at) FROM {RAW_TABLE};"
+# Never leaves idx_obs_raw_unprocessed. Taken before and after a date is
+# normalized, the difference is the rows that date's normalize got through.
+_UNPROCESSED_COUNT_SQL = f"SELECT COUNT(*) FROM {RAW_TABLE} WHERE is_processed = 0;"
 
 # One ledger row per capture. A run row is inserted with rows_processed = 0
 # before the fetch, so only a run that finished carries a count worth reading.
 _LEDGER_SQL = """
-SELECT s.fetched_at, s.run_id, r.status, r.rows_processed
+SELECT s.fetched_at, s.run_id, r.status, r.rows_processed, r.pipeline_stage
 FROM ingestion_snapshots AS s
 LEFT JOIN run_metadata AS r ON r.run_id = s.run_id
 WHERE s.source = ?
@@ -134,8 +162,13 @@ WHERE realm_slug  = ?
   AND observed_at <  ?;
 """
 
-# Items with at least one flagged row on the date and no unflagged one. Such
-# an item adds nothing to the date's rollup, so its baseline never moves.
+# Items with a flagged row on the date and no rollup row for it. On a date
+# whose rollup is level that is every item with all of its rows flagged: such
+# an item adds nothing to the date's rollup, so its baseline never moves. The
+# probe is one seek on the rollup's key for each flagged row. An earlier form
+# looked for an unflagged row of the item instead, which walks the item's rows
+# once for every flagged one: the square of them when all are flagged, under
+# the lock, on the dates a stale baseline flags most.
 _FULLY_FLAGGED_SQL = """
 SELECT COUNT(DISTINCT n.item_id)
 FROM market_observations_normalized AS n
@@ -145,12 +178,10 @@ WHERE n.realm_slug  = ?
   AND n.observed_at <  ?
   AND NOT EXISTS (
         SELECT 1
-        FROM market_observations_normalized AS m
-        WHERE m.item_id     = n.item_id
-          AND m.realm_slug  = n.realm_slug
-          AND m.is_outlier  = 0
-          AND m.observed_at >= ?
-          AND m.observed_at <  ?
+        FROM daily_rollup_item AS r
+        WHERE r.item_id    = n.item_id
+          AND r.realm_slug = n.realm_slug
+          AND r.obs_date   = ?
   );
 """
 
@@ -209,6 +240,11 @@ class DateResult:
 
     ``hours`` holds only the hours that were copied or have something to say.
     Hours the target already held are counted in ``hours_held``.
+
+    ``thin_rollup`` is set when the date had a rollup and no raw rows and was
+    salvaged all the same: the rollup's rows and the rows the ledger recorded.
+    ``dropped`` counts, by reason, the target's own unprocessed rows that
+    failed the row check after normalize refused the date.
     """
 
     obs_date: str
@@ -223,10 +259,20 @@ class DateResult:
     gap_states: dict[str, str] = field(default_factory=dict)
     rollup_rows: int = 0
     captured_rows: int = 0
+    thin_rollup: tuple[int, int] | None = None
+    dropped: dict[str, int] = field(default_factory=dict)
 
     @property
     def hours_copied(self) -> int:
         return sum(1 for hour in self.hours if hour.rows_copied)
+
+    @property
+    def hours_read(self) -> int:
+        return sum(1 for hour in self.hours if hour.rows_read)
+
+    @property
+    def rows_dropped(self) -> int:
+        return sum(self.dropped.values())
 
     @property
     def rows_read(self) -> int:
@@ -261,7 +307,13 @@ class DateResult:
 
     @property
     def reportable(self) -> bool:
-        return self.skipped or bool(self.hours) or self.had_work
+        return (
+            self.skipped
+            or bool(self.hours)
+            or self.had_work
+            or self.thin_rollup is not None
+            or bool(self.dropped)
+        )
 
 
 @dataclass
@@ -271,9 +323,12 @@ class SalvageResult:
     Attributes:
         dates:                 Dates with something to report, oldest first.
         dates_remaining:       Calendar dates left when ``limit_days`` ended the run.
-        hours_compared:        Copied hours that had a count to compare with.
-        unprocessed_remaining: Unprocessed raw rows in the target at the end.
+        hours_compared:        Hours read that had a count to compare with.
+        unprocessed_remaining: Unprocessed raw rows in the target at the end;
+            ``None`` when a stopped run could not read them.
         unprocessed_span:      First and last UTC date those rows fall on.
+        start_note:            Why ``since`` stood in for the source's oldest
+            row, when it had to.
         stopped:               The error that stopped the run, if one did.
     """
 
@@ -285,8 +340,9 @@ class SalvageResult:
     dates: list[DateResult] = field(default_factory=list)
     dates_remaining: int = 0
     hours_compared: int = 0
-    unprocessed_remaining: int = 0
+    unprocessed_remaining: int | None = 0
     unprocessed_span: tuple[str, str] | None = None
+    start_note: str | None = None
     stopped: str | None = None
 
     @property
@@ -296,6 +352,14 @@ class SalvageResult:
     @property
     def hours_copied(self) -> int:
         return sum(date_result.hours_copied for date_result in self.dates)
+
+    @property
+    def hours_read(self) -> int:
+        return sum(date_result.hours_read for date_result in self.dates)
+
+    @property
+    def rows_dropped(self) -> int:
+        return sum(date_result.rows_dropped for date_result in self.dates)
 
     @property
     def review_hours(self) -> list[HourResult]:
@@ -317,7 +381,10 @@ class SalvageResult:
     @property
     def needs_review(self) -> bool:
         return bool(
-            self.review_hours or self.unprocessed_remaining or self.nothing_verified
+            self.review_hours
+            or self.unprocessed_remaining
+            or self.nothing_verified
+            or self.rows_dropped
         )
 
     @property
@@ -325,7 +392,10 @@ class SalvageResult:
         if self.stopped is not None:
             return 1
         if self.dry_run:
-            return 0
+            # A dry run copies nothing, so it has no counts and leaves no
+            # rows behind. The hours it can already name are the same ones a
+            # real run would list.
+            return 1 if self.review_hours else 0
         return 1 if self.needs_review else 0
 
 
@@ -345,7 +415,8 @@ class _Prepared:
     columns: tuple[RawColumn, ...]
     captures: dict[str, _Capture]
     known_item_ids: frozenset[int]
-    oldest_hour: str | None
+    oldest_hour: str
+    start_note: str | None = None
 
 
 # ── The source file ───────────────────────────────────────────────────────────
@@ -434,8 +505,12 @@ class RowChecker:
     A row passes only if every value has the type its column declares, with
     NULL only where the column allows it; ``RawMarketObservation``'s own rules
     hold (a known faction and source, no negative copper or count); its date
-    falls inside the hour it was read for and parses; and its item is in the
-    target's registry.
+    falls inside the hour it was read for, parses, and is in UTC; and its item
+    is in the target's registry.
+
+    Every writer stores UTC, bare or with a zero offset. A date with any other
+    offset still sorts inside its hour as text, but SQLite's ``DATE()``
+    converts it, and the rollup would file the row under a neighbouring day.
     """
 
     _PYTHON_TYPES = {"TEXT": str, "INTEGER": int}
@@ -483,9 +558,13 @@ class RowChecker:
                 return REJECT_HOUR
             if observed != self._last_parsed:
                 try:
-                    datetime.fromisoformat(observed)
+                    offset = datetime.fromisoformat(observed).utcoffset()
                 except ValueError:
                     return REJECT_DATE
+                # None for a bare timestamp and a zero timedelta for +00:00
+                # or Z are both false.
+                if offset:
+                    return REJECT_OFFSET
                 self._last_parsed = observed
 
         if self._item is not None and row[self._item] not in self._known_item_ids:
@@ -518,6 +597,10 @@ def copy_hour(
     is bound to 0 whatever the source held. A failed read of the source rolls
     the hour back and returns it as raising. An error from the target rolls
     back and propagates.
+
+    ``MemoryError`` counts as a failed read. SQLite reports an allocation it
+    cannot make that way, a damaged record can ask for one, and it is not a
+    ``sqlite3.Error``.
     """
     names = ", ".join(_quoted(column.name) for column in columns)
     marks = ", ".join("?" for _ in columns)
@@ -535,9 +618,13 @@ def copy_hour(
                 chunk = next(chunks)
             except StopIteration:
                 break
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, MemoryError) as exc:
                 target.rollback()
-                return HourResult(hour=hour.hour, outcome=OUTCOME_RAISING, error=str(exc))
+                return HourResult(
+                    hour=hour.hour,
+                    outcome=OUTCOME_RAISING,
+                    error=str(exc) or exc.__class__.__name__,
+                )
 
             good = []
             for row in chunk:
@@ -562,9 +649,13 @@ def copy_hour(
 
 
 def _judge(hour: HourResult) -> str:
-    """Name a copied hour's outcome from its counts."""
+    """Name a copied hour's outcome from its counts.
+
+    Rejected rows make an hour short whether or not it has a count: an hour
+    whose run never finished is not excused the rows it lost.
+    """
     if hour.reference is None:
-        return OUTCOME_UNVERIFIED
+        return OUTCOME_SHORT if hour.rejected else OUTCOME_UNVERIFIED
     if hour.rows_read - hour.other_source_rows != hour.reference:
         return OUTCOME_MISMATCH
     if hour.rejected:
@@ -598,12 +689,14 @@ def _refuse_unusable_paths(source_path: Path, target_path: Path) -> None:
             "the salvage would normalize and roll up inside the file it is "
             "meant only to read"
         )
-    wal = Path(str(source_path) + "-wal")
-    if wal.is_file() and wal.stat().st_size > 0:
-        raise SalvageRefusedError(
-            f"{wal.name} is not empty: the source was not closed clean or "
-            "something has it open, and an immutable open would not see those pages"
-        )
+    for suffix in ("-wal", "-journal"):
+        side = Path(str(source_path) + suffix)
+        if side.is_file() and side.stat().st_size > 0:
+            raise SalvageRefusedError(
+                f"{side.name} is not empty: the source was not closed clean or "
+                "something has it open, and an immutable open reads the file "
+                "without it"
+            )
 
 
 def load_captures(
@@ -612,16 +705,22 @@ def load_captures(
     """Read the source's ledger for the range, one entry per captured hour.
 
     The reference for an hour is the sum of ``rows_processed`` over the
-    distinct finished runs that captured it. One unfinished run in the hour
-    leaves it with no reference at all.
+    distinct finished ingest runs that captured it. One run in the hour that
+    never finished, or that was not an ingest run, leaves it with no
+    reference at all.
     """
     per_hour: dict[str, dict[object, int | None]] = {}
-    for fetched_at, run_id, status, rows in source.execute(
+    for fetched_at, run_id, status, rows, stage in source.execute(
         _LEDGER_SQL, (LEDGER_SOURCE, start_iso, end_iso)
     ):
         if type(fetched_at) is not str:
             continue
-        finished = run_id is not None and status == "success" and type(rows) is int
+        finished = (
+            run_id is not None
+            and status == "success"
+            and stage == COUNTING_STAGE
+            and type(rows) is int
+        )
         key = run_id if run_id is not None else object()
         per_hour.setdefault(fetched_at[:13], {})[key] = rows if finished else None
     return {
@@ -656,20 +755,12 @@ def _prepare(
             raise SalvageRefusedError(
                 f"the source's {RAW_TABLE} has no column {', '.join(missing)}"
             )
-        oldest = source.execute(_OLDEST_ROW_SQL).fetchone()[0]
-        oldest_hour = oldest[:13] if type(oldest) is str else None
-
-        if since is None:
-            if oldest is None:
-                since = until
-            else:
-                try:
-                    since = date.fromisoformat(oldest[:10])
-                except (TypeError, ValueError) as exc:
-                    raise SalvageRefusedError(
-                        f"the source's oldest row has an unreadable date ({oldest!r}); "
-                        "pass --since"
-                    ) from exc
+        if not _has_observed_index(source):
+            raise SalvageRefusedError(
+                f"the source's {RAW_TABLE} has no index on observed_at; every hour "
+                "probe would scan the whole table"
+            )
+        since, oldest_hour, start_note = _starting_point(source, since)
         captures = load_captures(source, since.isoformat(), until.isoformat())
     except sqlite3.Error as exc:
         raise SalvageRefusedError(f"the source could not be read: {exc}") from exc
@@ -681,7 +772,63 @@ def _prepare(
         captures=captures,
         known_item_ids=known_item_ids,
         oldest_hour=oldest_hour,
+        start_note=start_note,
     )
+
+
+def _has_observed_index(source: sqlite3.Connection) -> bool:
+    """True when a whole-table index on the raw table leads with ``observed_at``.
+
+    Read from the index list, not from a query plan: plan wording moves
+    between SQLite versions, and a check that misread it would refuse a good
+    source with no way past it.
+    """
+    indexes = source.execute(f"PRAGMA index_list({RAW_TABLE});").fetchall()
+    for _, name, _, _, partial in indexes:
+        if partial:
+            continue
+        first = source.execute(f"PRAGMA index_info({_quoted(name)});").fetchone()
+        if first is not None and first[2] == "observed_at":
+            return True
+    return False
+
+
+def _starting_point(
+    source: sqlite3.Connection, since: date | None
+) -> tuple[date, str, str | None]:
+    """Where the range starts, the oldest hour to expect rows in, and a note.
+
+    Both come from the source's oldest raw row. When that row cannot be
+    established (the read raises, the table is empty, or its date does not
+    parse), ``since`` stands in for it and the note says why; with no
+    ``since`` there is nothing to start from and the run is refused.
+
+    The read is the leftmost entry of the ``observed_at`` index, which is
+    where the oldest hour sits, and the oldest hour is the one the prune has
+    been failing on. If the damage there is a bad page, this read meets it
+    first, so it must not be able to refuse a run that named its start.
+    """
+    problem = None
+    oldest = None
+    oldest_date = None
+    try:
+        oldest = source.execute(_OLDEST_ROW_SQL).fetchone()[0]
+    except (sqlite3.Error, MemoryError) as exc:
+        problem = f"the source's oldest row could not be read ({exc})"
+    else:
+        if oldest is None:
+            problem = "the source holds no raw rows"
+        else:
+            try:
+                oldest_date = date.fromisoformat(oldest[:10])
+            except (TypeError, ValueError):
+                problem = f"the source's oldest row has an unreadable date ({oldest!r})"
+
+    if problem is None:
+        return (since if since is not None else oldest_date), oldest[:13], None
+    if since is None:
+        raise SalvageRefusedError(f"{problem}, so nothing says where to start; pass --since")
+    return since, f"{since.isoformat()}T00", f"{problem}; --since is taken as the start"
 
 
 def _slices(current: date) -> list[tuple[str, str]]:
@@ -694,16 +841,17 @@ def _probe_source(source: sqlite3.Connection, start: str, end: str) -> bool | st
     """True or False for whether the source holds the hour, or its error text."""
     try:
         return bool(source.execute(_HOUR_EXISTS_SQL, (start, end)).fetchone()[0])
-    except sqlite3.Error as exc:
-        return str(exc)
+    except (sqlite3.Error, MemoryError) as exc:
+        return str(exc) or exc.__class__.__name__
 
 
-def _captured_rows(prepared: _Prepared, iso: str) -> int:
-    return sum(
-        capture.reference or 0
-        for hour, capture in prepared.captures.items()
-        if hour.startswith(iso)
-    )
+def _captured_on(prepared: _Prepared, iso: str) -> tuple[int, int, int]:
+    """What the ledger records for one date: rows, hours with a count, hours captured."""
+    captures = [
+        capture for hour, capture in prepared.captures.items() if hour.startswith(iso)
+    ]
+    counted = [capture.reference for capture in captures if capture.reference is not None]
+    return sum(counted), len(counted), len(captures)
 
 
 def _rollup_rows(conn: sqlite3.Connection, realms: Sequence[str], current: date) -> int:
@@ -718,15 +866,21 @@ def _rollup_rows(conn: sqlite3.Connection, realms: Sequence[str], current: date)
 def _absent_hour(
     prepared: _Prepared, hour: str, in_source: bool | str
 ) -> HourResult | None:
-    """Judge an hour the target lacks without copying it. None means copy it or say nothing."""
+    """Judge an hour the target lacks without copying it. None means copy it or say nothing.
+
+    An hour with a capture on record and rows in neither file is missing. The
+    ledger row is written in the transaction that writes the rows, so the
+    rows existed whether or not the run went on to record its count; only a
+    finished capture of zero rows has nothing to lose. Hours before the
+    source's oldest row are the prune's work and are not listed.
+    """
     capture = prepared.captures.get(hour)
     if isinstance(in_source, str):
         return HourResult(hour=hour, outcome=OUTCOME_RAISING, error=in_source)
     if not in_source:
         if (
             capture is not None
-            and capture.reference
-            and prepared.oldest_hour is not None
+            and (capture.reference is None or capture.reference > 0)
             and hour >= prepared.oldest_hour
         ):
             return HourResult(hour=hour, outcome=OUTCOME_MISSING, reference=capture.reference)
@@ -907,14 +1061,14 @@ class SalvageObservationsStage(PipelineStage):
                     date_result.hours.append(hour)
 
             pending = conn.execute(_PENDING_ON_DATE_SQL, (iso, following)).fetchone()[0]
+            unprocessed_before = (
+                conn.execute(_UNPROCESSED_COUNT_SQL).fetchone()[0] if pending else 0
+            )
 
         if pending:
-            # A failure here stops the run: the next date's baseline rests on
-            # this date's rollup.
-            norm_run = NormalizeStage(config=self.config, db_path=self.db_path).run(
-                as_of=current
+            date_result.rows_normalized = self._normalize_date(
+                prepared, checker, current, date_result, unprocessed_before
             )
-            date_result.rows_normalized = norm_run.rows_processed or 0
 
         # A fresh connection with nothing open on it, so the rollup's
         # BEGIN IMMEDIATE is not refused behind a read left over from above.
@@ -928,6 +1082,92 @@ class SalvageObservationsStage(PipelineStage):
             if date_result.reportable:
                 self._read_date_report(conn, realms, iso, following, date_result)
 
+    def _normalize_date(
+        self,
+        prepared: _Prepared,
+        checker: RowChecker,
+        current: date,
+        date_result: DateResult,
+        unprocessed_before: int,
+    ) -> int:
+        """Normalize one date as of itself and return the rows it normalized.
+
+        A failure here stops the run: the next date's baseline rests on this
+        date's rollup. One kind is worked past first. If the date's own
+        unprocessed rows include some that fail the row check, they are what
+        normalize raised on or would raise on next; they are dropped and
+        normalize runs once more. A second failure, or a first one with
+        nothing to drop, stops the run as before.
+        """
+        try:
+            run = NormalizeStage(config=self.config, db_path=self.db_path).run(as_of=current)
+            return run.rows_processed or 0
+        except Exception:
+            dropped = self._drop_damaged_pending(prepared, checker, current)
+            if not dropped:
+                raise
+            date_result.dropped = dropped
+            logger.warning(
+                "Salvage %s | normalize failed; dropped after copy=%d %s; normalizing again",
+                current.isoformat(), sum(dropped.values()), dropped,
+            )
+
+        NormalizeStage(config=self.config, db_path=self.db_path).run(as_of=current)
+        # The first attempt may have committed batches before it raised, so
+        # the second one's own count is not the date's.
+        return unprocessed_before - self._count_unprocessed() - sum(dropped.values())
+
+    def _drop_damaged_pending(
+        self, prepared: _Prepared, checker: RowChecker, current: date
+    ) -> dict[str, int]:
+        """Delete the date's unprocessed rows that fail the row check.
+
+        Returns how many went, by reason; empty when none fail, or when the
+        rows cannot be read at all, which leaves the caller's own error to
+        stand. Text is decoded per value here too, since a byte that is not
+        UTF-8 is one of the things normalize raises on.
+        """
+        from wow_forecaster.db.connection import get_connection
+
+        iso = current.isoformat()
+        following = (current + timedelta(days=1)).isoformat()
+        names = ", ".join(_quoted(column.name) for column in prepared.columns)
+        dropped: dict[str, int] = {}
+        doomed: list[tuple[int]] = []
+        try:
+            with self._connect(get_connection) as conn:
+                conn.text_factory = _decode_or_bytes
+                cursor = conn.execute(
+                    f"SELECT obs_id, {names} FROM {RAW_TABLE} "
+                    "WHERE is_processed = 0 AND observed_at >= ? AND observed_at < ?;",
+                    (iso, following),
+                )
+                for row in cursor:
+                    # The bounds are the ones the rows were selected by, so
+                    # the hour rule cannot fire: this asks about the values.
+                    reason = checker.reason(row[1:], iso, following)
+                    if reason is not None:
+                        dropped[reason] = dropped.get(reason, 0) + 1
+                        doomed.append((row[0],))
+                if doomed:
+                    conn.execute("BEGIN IMMEDIATE;")
+                    conn.executemany(
+                        f"DELETE FROM {RAW_TABLE} WHERE obs_id = ? AND is_processed = 0;",
+                        doomed,
+                    )
+        except sqlite3.Error as exc:
+            logger.warning(
+                "Salvage %s | the unprocessed rows could not be re-checked: %s", iso, exc
+            )
+            return {}
+        return dropped
+
+    def _count_unprocessed(self) -> int:
+        from wow_forecaster.db.connection import get_connection
+
+        with self._connect(get_connection) as conn:
+            return conn.execute(_UNPROCESSED_COUNT_SQL).fetchone()[0]
+
     def _mark_skipped(
         self,
         conn: sqlite3.Connection,
@@ -939,14 +1179,28 @@ class SalvageObservationsStage(PipelineStage):
         """Skip a date that has a rollup and no raw rows. True when skipped.
 
         That is a date already salvaged and since pruned, and copying it again
-        would only be undone by the next prune.
+        would only be undone by the next prune. The rollup has to be of a size
+        with what the ledger recorded: one stray rollup row on a date that was
+        never salvaged would otherwise skip the whole date. With captures on
+        record and no count among them there is nothing to hold the rollup
+        against, and the date is not skipped.
         """
         rollup_total = _rollup_rows(conn, realms, current)
         if rollup_total == 0:
             return False
+        captured, counted_hours, captured_hours = _captured_on(prepared, current.isoformat())
+        if captured_hours and (
+            counted_hours == 0 or rollup_total * THIN_ROLLUP_FACTOR < captured
+        ):
+            date_result.thin_rollup = (rollup_total, captured)
+            logger.warning(
+                "Salvage %s not skipped | rollup rows=%d against captured=%d",
+                current.isoformat(), rollup_total, captured,
+            )
+            return False
         date_result.skipped = True
         date_result.rollup_rows = rollup_total
-        date_result.captured_rows = _captured_rows(prepared, current.isoformat())
+        date_result.captured_rows = captured
         return True
 
     def _salvage_hour(
@@ -1006,7 +1260,7 @@ class SalvageObservationsStage(PipelineStage):
                 _OUTLIER_COUNT_SQL, (realm, iso, following)
             ).fetchone()[0]
             date_result.fully_flagged_items += conn.execute(
-                _FULLY_FLAGGED_SQL, (realm, iso, following, iso, following)
+                _FULLY_FLAGGED_SQL, (realm, iso, following, iso)
             ).fetchone()[0]
         logger.info(
             "Salvage %s | copied=%d normalized=%d outliers=%d of %d | "
@@ -1021,9 +1275,7 @@ class SalvageObservationsStage(PipelineStage):
         from wow_forecaster.db.connection import get_connection
 
         with self._connect(get_connection) as conn:
-            count = conn.execute(
-                f"SELECT COUNT(*) FROM {RAW_TABLE} WHERE is_processed = 0;"
-            ).fetchone()[0]
+            count = conn.execute(_UNPROCESSED_COUNT_SQL).fetchone()[0]
             self.result.unprocessed_remaining = count
             if count:
                 oldest, newest = conn.execute(
@@ -1031,6 +1283,22 @@ class SalvageObservationsStage(PipelineStage):
                     "WHERE is_processed = 0;"
                 ).fetchone()
                 self.result.unprocessed_span = (str(oldest)[:10], str(newest)[:10])
+
+    def read_leftovers_after_stop(self) -> None:
+        """Count what a stopped run left unprocessed.
+
+        The date loop reads this itself when it completes. A run that stopped
+        never got there, and zero would be a claim nothing checked: the crash
+        path in #175 decides its next command on this number. If the count
+        cannot be read either, it is left as ``None`` and the error that
+        stopped the run stays the one reported.
+        """
+        try:
+            self._read_leftovers()
+        except sqlite3.Error as exc:
+            logger.warning("Salvage | the unprocessed rows could not be counted: %s", exc)
+            self.result.unprocessed_remaining = None
+            self.result.unprocessed_span = None
 
     def _connect(self, get_connection):
         return get_connection(
@@ -1069,13 +1337,15 @@ def salvage_observations(
         reader:     Override for how an hour is read (tests).
 
     Returns:
-        The result. A run that stopped on an error is returned with
-        ``stopped`` set and is not raised, so the caller can still report the
-        dates that finished.
+        The result. A run that stopped on an error, a dry run included, is
+        returned with ``stopped`` set and is not raised, so the caller can
+        still report the dates that finished and the rows left unprocessed.
 
     Raises:
         SalvageRefusedError: Before anything is written, when the source is
-            missing, is the target, has a pending WAL, or lacks a column.
+            missing, is the target, has a pending WAL or journal, lacks a
+            column or an index on ``observed_at``, or has no oldest row to
+            start from and ``since`` was not given.
         ValueError:     For a date that is not ``YYYY-MM-DD``.
     """
     until_date = _as_date(until, "until")
@@ -1097,9 +1367,16 @@ def salvage_observations(
         result.target = str(target_path)
         result.since = prepared.since.isoformat()
         result.until = prepared.until.isoformat()
+        result.start_note = prepared.start_note
 
         if dry_run:
-            stage.plan(source, prepared, limit_days)
+            try:
+                stage.plan(source, prepared, limit_days)
+            except Exception as exc:
+                # A dry run has no run row to mark; it ends the way a real
+                # run does, so the caller prints one kind of failure.
+                logger.error("Salvage dry run FAILED: %s", exc, exc_info=True)
+                result.stopped = str(exc) or exc.__class__.__name__
             return result
 
         try:
@@ -1115,6 +1392,7 @@ def salvage_observations(
             # failed. KeyboardInterrupt and SystemExit are not Exceptions and
             # pass straight through.
             result.stopped = str(exc) or exc.__class__.__name__
+            stage.read_leftovers_after_stop()
         return result
     finally:
         source.close()

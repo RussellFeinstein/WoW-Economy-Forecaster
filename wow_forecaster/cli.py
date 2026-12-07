@@ -4655,7 +4655,7 @@ def salvage_observations_cmd(
         None,
         "--since",
         help="First UTC date to salvage (YYYY-MM-DD). Defaults to the source's "
-             "oldest raw row.",
+             "oldest raw row, and is required when that row cannot be read.",
     ),
     dry_run: bool = typer.Option(
         False,
@@ -4689,8 +4689,15 @@ def salvage_observations_cmd(
 
     \b
     Exit 1 when the run ended on an error ("stopped"), or completed with
-    hours to review ("finished with"). Running the same command again picks
-    up where either left off.
+    something to review ("finished with"): an hour that came up short, did
+    not match its count, is missing, has no capture or could not be read,
+    rows left unprocessed, or rows dropped after copy. A dry run exits 1
+    when it already lists such an hour. Running the same command again picks
+    up where a stop left off.
+
+    \b
+    If the source's oldest row cannot be read, pass --since: it is then
+    taken as the start, and the report says so.
 
     \b
     Examples:
@@ -4748,7 +4755,12 @@ def salvage_observations_cmd(
     typer.echo(f"  Source : {result.source}")
     typer.echo(f"  Target : {result.target}")
     typer.echo(f"  Range  : {result.since} -> {result.until} (exclusive)")
+    if result.start_note:
+        typer.echo(f"  Note   : {result.start_note}")
     typer.echo("")
+
+    def _counted(count: int, noun: str) -> str:
+        return f"{count:,} {noun}{'' if count == 1 else 's'}"
 
     listed = []
     for date_result in result.dates:
@@ -4757,6 +4769,18 @@ def salvage_observations_cmd(
             for hour in date_result.hours
             if hour.outcome in REVIEW_OUTCOMES or hour.outcome == OUTCOME_UNVERIFIED
         ]
+        if date_result.thin_rollup is not None:
+            # The date had a rollup and no raw rows, and was salvaged anyway.
+            held, on_record = date_result.thin_rollup
+            against = (
+                f"against {on_record:,} on record"
+                if on_record
+                else "and no hour of the date has a count on record"
+            )
+            typer.echo(
+                f"  {date_result.obs_date}  not skipped: its rollup holds"
+                f" {_counted(held, 'row')} {against}"
+            )
         if date_result.skipped:
             typer.echo(
                 f"  {date_result.obs_date}  skipped, rolled up already"
@@ -4774,6 +4798,13 @@ def salvage_observations_cmd(
         else:
             share = date_result.outlier_share
             states = ", ".join(sorted(set(date_result.gap_states.values()))) or "-"
+            dropped = ""
+            if date_result.dropped:
+                reasons = ", ".join(
+                    f"{reason} {count:,}"
+                    for reason, count in sorted(date_result.dropped.items())
+                )
+                dropped = f" | dropped after copy {date_result.rows_dropped:,} ({reasons})"
             typer.echo(
                 f"  {date_result.obs_date}"
                 f"  hours {date_result.hours_copied}"
@@ -4782,8 +4813,9 @@ def salvage_observations_cmd(
                 f" | rejected {date_result.rows_rejected:,}"
                 f" | normalized {date_result.rows_normalized:,}"
                 f" | outliers {'-' if share is None else format(share, '.1%')}"
-                f" | items all flagged {date_result.fully_flagged_items:,}"
+                f" | flagged, not rolled up {date_result.fully_flagged_items:,}"
                 f" | other realms {date_result.other_realm_rows:,}"
+                f"{dropped}"
                 f" | {states}"
             )
     if not result.dates:
@@ -4813,14 +4845,27 @@ def salvage_observations_cmd(
         noun = "date remains" if result.dates_remaining == 1 else "dates remain"
         typer.echo(f"  {result.dates_remaining} {noun} in the range (--limit-days).")
 
+    review_count = len(result.review_hours)
+
     if result.dry_run:
         typer.echo("  [DRY RUN] No data written.")
+        if result.stopped is not None:
+            _fail(f"salvage-observations stopped: {result.stopped}")
+        if review_count:
+            # The same hours a real run would list, so the same exit code.
+            _fail(
+                "salvage-observations dry run found "
+                f"{_counted(review_count, 'hour')} to review."
+            )
         return
 
     typer.echo(
-        f"  Hours compared   : {result.hours_compared} of {result.hours_copied} copied"
+        f"  Hours compared   : {result.hours_compared} of {result.hours_read} read"
     )
-    if result.unprocessed_remaining:
+    if result.unprocessed_remaining is None:
+        # A stopped run whose count could not be read either. Not zero.
+        typer.echo("  Unprocessed left : not read")
+    elif result.unprocessed_remaining:
         first, last = result.unprocessed_span or ("?", "?")
         typer.echo(
             f"  Unprocessed left : {result.unprocessed_remaining:,} rows, {first} to {last}"
@@ -4835,13 +4880,14 @@ def salvage_observations_cmd(
 
     if result.needs_review:
         reasons = []
-        review_count = len(result.review_hours)
         if review_count:
-            reasons.append(f"{review_count} hour{'' if review_count == 1 else 's'} to review")
+            reasons.append(f"{_counted(review_count, 'hour')} to review")
         if result.unprocessed_remaining:
             reasons.append(f"{result.unprocessed_remaining:,} unprocessed rows left")
         if result.nothing_verified:
             reasons.append("no hour that could be checked against a count")
+        if result.rows_dropped:
+            reasons.append(f"{_counted(result.rows_dropped, 'row')} dropped after copy")
         _fail(f"salvage-observations finished with {', '.join(reasons)}.")
 
     typer.echo("[OK] salvage-observations complete.")
