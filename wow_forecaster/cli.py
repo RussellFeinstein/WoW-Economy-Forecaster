@@ -4547,7 +4547,7 @@ def backfill_rollups_cmd(
             pct = done / total * 100 if total else 0
             typer.echo(f"    {done}/{total} dates ({pct:.0f}%)")
 
-        arch_total, item_total = backfill_rollups(
+        result = backfill_rollups(
             conn, target_realm,
             batch_days=batch_days,
             progress_callback=_progress,
@@ -4555,7 +4555,8 @@ def backfill_rollups_cmd(
 
     typer.echo(
         f"\n[OK] backfill-rollups complete."
-        f"  archetype rows: {arch_total:,}  |  item rows: {item_total:,}"
+        f"  archetype rows: {result.archetype_rows:,}"
+        f"  |  item rows: {result.item_rows:,}"
     )
 
 

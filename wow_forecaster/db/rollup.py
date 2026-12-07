@@ -27,6 +27,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, timedelta
 
 logger = logging.getLogger(__name__)
@@ -208,12 +209,20 @@ def upsert_rollups_for_date(
     return arch, item
 
 
+@dataclass(frozen=True)
+class BackfillResult:
+    """What one ``backfill_rollups`` call wrote."""
+
+    archetype_rows: int
+    item_rows: int
+
+
 def backfill_rollups(
     conn: sqlite3.Connection,
     realm_slug: str,
     batch_days: int = 7,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> tuple[int, int]:
+) -> BackfillResult:
     """Full backfill of both rollup tables from existing normalized data.
 
     Processes dates in batches to avoid holding large transactions.
@@ -225,7 +234,7 @@ def backfill_rollups(
         progress_callback: Optional ``fn(dates_done, total_dates)`` for progress.
 
     Returns:
-        Tuple of (total_archetype_rows, total_item_rows).
+        A ``BackfillResult`` with the archetype and item row totals.
     """
     # Find date range in normalized data
     row = conn.execute(
@@ -239,7 +248,7 @@ def backfill_rollups(
 
     if row is None or row[0] is None:
         logger.warning("No normalized data found for realm=%s", realm_slug)
-        return 0, 0
+        return BackfillResult(archetype_rows=0, item_rows=0)
 
     min_d = date.fromisoformat(row[0])
     max_d = date.fromisoformat(row[1])
@@ -285,4 +294,4 @@ def backfill_rollups(
         "Backfill complete: %d archetype rows, %d item rows",
         total_arch, total_item,
     )
-    return total_arch, total_item
+    return BackfillResult(archetype_rows=total_arch, item_rows=total_item)

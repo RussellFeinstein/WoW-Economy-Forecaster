@@ -30,9 +30,8 @@ def conn() -> sqlite3.Connection:
     return c
 
 
-@pytest.fixture
-def seeded_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
-    """DB with sample normalized observations for rollup testing."""
+def _seed_observations(conn: sqlite3.Connection) -> None:
+    """Sample normalized observations: two items, two dates, one outlier row."""
     # Seed archetype + item
     conn.execute("""
         INSERT INTO economic_archetypes (archetype_id, slug, display_name, category_tag)
@@ -116,6 +115,12 @@ def seeded_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
     """)
 
     conn.commit()
+
+
+@pytest.fixture
+def seeded_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+    """DB with sample normalized observations for rollup testing."""
+    _seed_observations(conn)
     return conn
 
 
@@ -335,9 +340,9 @@ class TestUpsertRollupsForDate:
 
 class TestBackfillRollups:
     def test_backfills_all_dates(self, seeded_conn):
-        arch, item = backfill_rollups(seeded_conn, "us", batch_days=1)
-        assert arch >= 2  # at least day 1 and day 2
-        assert item >= 4  # 2 items x 2 days
+        result = backfill_rollups(seeded_conn, "us", batch_days=1)
+        assert result.archetype_rows >= 2  # at least day 1 and day 2
+        assert result.item_rows >= 4  # 2 items x 2 days
 
     def test_progress_callback(self, seeded_conn):
         progress = []
@@ -349,13 +354,13 @@ class TestBackfillRollups:
         assert progress[-1][0] == progress[-1][1]  # final: done == total
 
     def test_empty_realm(self, conn):
-        arch, item = backfill_rollups(conn, "nonexistent")
-        assert arch == 0
-        assert item == 0
+        result = backfill_rollups(conn, "nonexistent")
+        assert result.archetype_rows == 0
+        assert result.item_rows == 0
 
     def test_idempotent(self, seeded_conn):
-        a1, i1 = backfill_rollups(seeded_conn, "us")
-        a2, i2 = backfill_rollups(seeded_conn, "us")
+        backfill_rollups(seeded_conn, "us")
+        backfill_rollups(seeded_conn, "us")
         # Counts should be the same (upsert overwrites, doesn't duplicate)
         n = seeded_conn.execute("SELECT COUNT(*) FROM daily_rollup_archetype").fetchone()[0]
         assert n == 2  # 2 dates, 1 archetype each
