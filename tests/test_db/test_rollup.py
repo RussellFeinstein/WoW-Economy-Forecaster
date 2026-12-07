@@ -1055,6 +1055,51 @@ class TestBackfillTransaction:
         ).fetchone()[0]
         assert notes == "pending"
 
+    def test_failed_batch_is_rolled_back_and_frees_the_lock(self, seeded_db, monkeypatch):
+        """A raising upsert must not leave a batch half written or the lock held.
+
+        The item statement is swapped for one that cannot prepare, so the
+        batch fails after its archetype upsert has already run. A caller that
+        keeps its connection open would otherwise hold the write lock, with
+        the archetype rows pending, until it closed.
+        """
+        monkeypatch.setattr(
+            rollup, "_UPSERT_ITEM_SQL", "INSERT INTO no_such_table VALUES (?, ?, ?)"
+        )
+        conn = _open(seeded_db)
+        conn.execute("PRAGMA journal_mode = WAL;")
+        other = sqlite3.connect(seeded_db, timeout=0)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="no_such_table"):
+                backfill_rollups(conn, "us")
+
+            assert not conn.in_transaction
+            assert _rollup_dates(conn, "daily_rollup_archetype") == []
+            # The write lock is free again: another connection writes at once.
+            other.execute("UPDATE items SET notes = 'after' WHERE item_id = 100")
+            other.commit()
+        finally:
+            other.close()
+            conn.close()
+
+    def test_failed_batch_leaves_a_callers_transaction_to_the_caller(
+        self, seeded_conn, monkeypatch
+    ):
+        """A rollback here would throw away what the caller wrote before the call."""
+        monkeypatch.setattr(
+            rollup, "_UPSERT_ITEM_SQL", "INSERT INTO no_such_table VALUES (?, ?, ?)"
+        )
+        seeded_conn.execute("UPDATE items SET notes = 'pending' WHERE item_id = 100")
+
+        with pytest.raises(sqlite3.OperationalError, match="no_such_table"):
+            backfill_rollups(seeded_conn, "us")
+
+        assert seeded_conn.in_transaction
+        notes = seeded_conn.execute(
+            "SELECT notes FROM items WHERE item_id = 100"
+        ).fetchone()[0]
+        assert notes == "pending"
+
 
 def _invoke(db: Path, *args: str):
     return CliRunner().invoke(
@@ -1109,12 +1154,14 @@ class TestBackfillRollupsCli:
     def test_dry_run_prints_the_gap_table_and_writes_nothing(self, seeded_db):
         result = _invoke(seeded_db, "--dry-run")
         assert result.exit_code == 0, result.output
+        # Checked before the output, so a dry run that writes fails on the write
+        # and not on what it printed. Both dates are behind, so a run that wrote
+        # would have left rows here.
+        assert _item_rollup_dates(seeded_db) == []
         assert "behind" in _table_line(result.output, "2026-03-15")
         assert "behind" in _table_line(result.output, "2026-03-16")
         assert "Source rows: 8" in result.output
         assert "[DRY RUN] No data written." in result.output
-        # Both dates are behind, so a run that wrote would have left rows here.
-        assert _item_rollup_dates(seeded_db) == []
 
     def test_bounded_dry_run_prints_the_table_on_an_empty_database(self, empty_db):
         result = _invoke(
