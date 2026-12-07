@@ -1041,6 +1041,20 @@ class TestBackfillTransaction:
         assert len(attempts) == 2, attempts
         assert all("locked" in attempt for attempt in attempts), attempts
 
+    def test_runs_inside_a_transaction_the_caller_already_holds(self, seeded_conn):
+        """BEGIN inside a transaction raises, so the caller's own is kept."""
+        seeded_conn.execute("UPDATE items SET notes = 'pending' WHERE item_id = 100")
+        assert seeded_conn.in_transaction
+
+        result = backfill_rollups(seeded_conn, "us")
+
+        assert [gap.obs_date for gap in result.written] == ["2026-03-15", "2026-03-16"]
+        assert not seeded_conn.in_transaction
+        notes = seeded_conn.execute(
+            "SELECT notes FROM items WHERE item_id = 100"
+        ).fetchone()[0]
+        assert notes == "pending"
+
 
 def _invoke(db: Path, *args: str):
     return CliRunner().invoke(

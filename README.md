@@ -341,6 +341,30 @@ off. Idempotent, so re-running is a no-op. Setup and behavior:
 wow-forecaster sync-snapshots      [--since YYYY-MM-DD] [--dry-run] [--limit N]
 ```
 
+### Rollup Repair
+
+Rebuilds the daily rollup tables from the normalized observations, date by date.
+Each date reads one of four states, from its normalized row count against
+`daily_rollup_item`:
+
+| State | Meaning | Written |
+|---|---|---|
+| `level` | the rollup holds every normalized row | yes, unless `--only-behind` |
+| `behind` | there are normalized rows the rollup does not hold | yes |
+| `would shrink` | fewer normalized rows than the rollup holds | never |
+| `no source rows` | no normalized rows are left for the date | never |
+
+A date is rolled up when it is behind, and never when the write would lower its
+count. Once the pruner has deleted part of a date, a rollup rebuilt from what
+survives describes a smaller day, and the rows it replaced exist nowhere else.
+`--dry-run` prints the table and writes nothing; with both dates given it prints
+the table even when the range holds no normalized rows.
+
+```bash
+wow-forecaster backfill-rollups    [--realm SLUG] [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] \
+                                   [--only-behind] [--batch-days N] [--dry-run]
+```
+
 ### Database Backup
 
 The durable tables (rollups, forecasts, recommendations, backtests, drift/health
