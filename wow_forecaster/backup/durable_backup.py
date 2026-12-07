@@ -26,6 +26,16 @@ Machine-safety: the build never reads the ~9.7 GB observation tables — only
 their ``CREATE`` text (instant) plus the data of the small durable tables. No
 ``VACUUM`` (the inserts already produce a compact file).
 
+Why row by row (#176): a plain ``INSERT INTO main.t SELECT * FROM src.t`` into
+an empty table of the same shape runs as SQLite's transfer, which copies the
+source's index b-trees entry for entry instead of building them from the rows.
+An index created with its table (the one behind a UNIQUE constraint) is copied
+that way, damage included, which is how every backup from 2026-10-12 on carried
+the broken index on ``daily_rollup_item``. :func:`copy_statement` rules the
+transfer out, so every index in the file is built from the copied rows, and a
+duplicate key a damaged source index let in fails the build instead of passing
+into the backup. ``skip_rows`` leaves one row of such a key out.
+
 Usage
 -----
 ::
@@ -47,6 +57,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Iterable, Mapping, Sequence
 
     from wow_forecaster.config import AppConfig
 
@@ -85,6 +96,7 @@ class BackupResult:
         bytes_gz:      Gzipped size in bytes.
         object_key:    Bucket key the ``.db.gz`` was (or would be) uploaded to.
         uploaded:      True when the object was uploaded to the store.
+        rows_skipped:  Table name -> source rowids left out (``skip_rows``).
     """
 
     out_path:      Path
@@ -94,6 +106,7 @@ class BackupResult:
     bytes_gz:      int = 0
     object_key:    str = ""
     uploaded:      bool = False
+    rows_skipped:  dict[str, list[int]] = field(default_factory=dict)
 
 
 # ── Build ─────────────────────────────────────────────────────────────────────
@@ -119,24 +132,105 @@ def _schema_objects(conn: sqlite3.Connection) -> list[tuple[str, str, str]]:
     return [(r[0], r[1], r[2]) for r in rows]
 
 
+def copy_statement(name: str, skip_rowids: Iterable[int] = ()) -> tuple[str, tuple[int, ...]]:
+    """Return the ``(sql, params)`` that copies one table from ``src`` row by row.
+
+    SQLite runs a bare ``INSERT INTO main.t SELECT * FROM src.t`` into an empty
+    table of the same shape as a transfer, copying the source's table and index
+    b-trees record for record (``RowData`` in ``EXPLAIN``). The transfer is never
+    tried when the SELECT has a WHERE or an ORDER BY clause, so ``ORDER BY rowid``
+    turns it off while keeping the source's row order and reading only the
+    table b-tree. Every index on the destination is then built from the rows.
+
+    ``SELECT *`` does not carry an implicit rowid, so a table without an
+    ``INTEGER PRIMARY KEY`` gets new rowids in the copy; the values do not
+    change. An ``INTEGER PRIMARY KEY`` is a named column and keeps its values.
+    """
+    rowids = tuple(sorted(set(skip_rowids)))
+    sql = f'INSERT INTO main."{name}" SELECT * FROM src."{name}"'
+    if rowids:
+        sql += f" WHERE rowid NOT IN ({', '.join('?' for _ in rowids)})"
+    return sql + " ORDER BY rowid;", rowids
+
+
+def parse_skip_rows(values: Sequence[str]) -> dict[str, set[int]]:
+    """Parse ``--skip-row TABLE:ROWID`` values into ``{table: {rowid, ...}}``.
+
+    Raises:
+        ValueError: a value is not ``TABLE:ROWID`` with an integer rowid.
+    """
+    skips: dict[str, set[int]] = {}
+    for value in values:
+        table, sep, rowid = value.rpartition(":")
+        try:
+            if not sep or not table:
+                raise ValueError(value)
+            skips.setdefault(table, set()).add(int(rowid))
+        except ValueError as exc:
+            raise ValueError(f"--skip-row must be TABLE:ROWID, got {value!r}") from exc
+    return skips
+
+
+def _check_skip_rows(
+    conn: sqlite3.Connection, tables: list[str], skips: dict[str, list[int]]
+) -> None:
+    """Refuse a skip that names no copied table or no existing row."""
+    for name, rowids in skips.items():
+        if name not in tables:
+            raise ValueError(f"skip-row: the source has no table named {name!r}")
+        if name in EXCLUDED_TABLES:
+            raise ValueError(
+                f"skip-row: {name} is not copied (an excluded observation table), "
+                "so there is no row to leave out"
+            )
+        found = {
+            r[0]
+            for r in conn.execute(
+                f'SELECT rowid FROM src."{name}" WHERE rowid IN '
+                f"({', '.join('?' for _ in rowids)})",
+                rowids,
+            )
+        }
+        missing = [r for r in rowids if r not in found]
+        if missing:
+            raise ValueError(
+                f"skip-row: {name} has no row with rowid {', '.join(map(str, missing))}"
+            )
+
+
 def build_durable_db(
     src_db_path: str | Path,
     out_path: str | Path,
     busy_timeout_ms: int = 30000,
+    skip_rows: Mapping[str, Iterable[int]] | None = None,
 ) -> BackupResult:
     """Build a durable-only SQLite file at ``out_path`` from ``src_db_path``.
 
     Copies every user table and index schema from the source, then copies data
-    for every table except :data:`EXCLUDED_TABLES`. Runs ``foreign_key_check``
-    and raises if the result is inconsistent.
+    row by row (:func:`copy_statement`) for every table except
+    :data:`EXCLUDED_TABLES`. Runs ``foreign_key_check`` and raises if the result
+    is inconsistent.
 
     The source is only ever read; the destination is a fresh file in the default
     rollback-journal mode (never WAL), so there is no ``-wal`` to fold in before
     gzip.
 
+    Args:
+        skip_rows: Table name -> source rowids to leave out of the copy, for a
+                   key a damaged source index let in twice. A table the source
+                   lacks, an excluded table, or a rowid matching no row is an
+                   error before anything is copied.
+
     Returns:
-        A :class:`BackupResult` with ``out_path``, ``tables_copied``, and
-        ``bytes_raw`` populated (gzip/upload happen in :func:`run_backup`).
+        A :class:`BackupResult` with ``out_path``, ``tables_copied``,
+        ``rows_skipped`` and ``bytes_raw`` populated (gzip/upload happen in
+        :func:`run_backup`).
+
+    Raises:
+        ValueError:   ``skip_rows`` names something that cannot be skipped.
+        RuntimeError: a copied row breaks one of its table's constraints (a
+                      duplicate key), or ``foreign_key_check`` fails. No output
+                      file is left behind.
     """
     import sqlite3
 
@@ -146,6 +240,7 @@ def build_durable_db(
     if out.exists():
         out.unlink()
 
+    skips = {name: sorted(set(rowids)) for name, rowids in (skip_rows or {}).items()}
     result = BackupResult(out_path=out)
 
     # Autocommit mode (isolation_level=None) so the explicit BEGIN/COMMIT below
@@ -162,6 +257,9 @@ def build_durable_db(
         indexes = [(name, sql) for typ, name, sql in objects if typ == "index"]
         others = [(name, sql) for typ, name, sql in objects if typ not in ("table", "index")]
 
+        _check_skip_rows(conn, tables, skips)
+        result.rows_skipped = {name: rowids for name, rowids in skips.items() if rowids}
+
         conn.execute("BEGIN;")
 
         # 1. Recreate every table (including the excluded ones, so the restore
@@ -171,18 +269,31 @@ def build_durable_db(
             if typ == "table":
                 conn.execute(sql)
 
-        # 2. Copy data for the durable tables only. Column order matches because
-        #    each table was created from the source's exact CREATE statement.
+        # 2. Copy data for the durable tables only, row by row. Column order
+        #    matches because each table was created from the source's exact
+        #    CREATE statement. copy_statement() keeps SQLite from running this
+        #    as a transfer, which would copy the source's index b-trees entry
+        #    for entry, damage included (#176).
         for name in tables:
             if name in EXCLUDED_TABLES:
                 result.tables_copied[name] = 0
                 continue
-            conn.execute(f'INSERT INTO main."{name}" SELECT * FROM src."{name}";')
+            sql, params = copy_statement(name, skips.get(name, ()))
+            try:
+                conn.execute(sql, params)
+            except sqlite3.IntegrityError as exc:
+                raise RuntimeError(
+                    f"{name}: {exc}. The source holds a row this table's own "
+                    "constraints refuse (a damaged index lets a second row in "
+                    f"for one key); leave one of them out with --skip-row {name}:ROWID"
+                ) from exc
             (changed,) = conn.execute("SELECT changes();").fetchone()
             result.tables_copied[name] = int(changed)
 
-        # 3. Indexes (and any views/triggers) after the bulk load — faster, and
-        #    UNIQUE indexes still validate against the freshly loaded rows.
+        # 3. Explicit indexes (and any views/triggers) after the bulk load, so
+        #    each is built from the copied rows. The index behind a UNIQUE or
+        #    PRIMARY KEY constraint is not among them: it came with its table in
+        #    step 1, was filled row by row in step 2, and refused any duplicate.
         for _name, sql in indexes:
             conn.execute(sql)
         for _name, sql in others:
@@ -342,6 +453,7 @@ def run_backup(
     output_dir: str | Path | None = None,
     now: datetime | None = None,
     s3_client: Any | None = None,
+    skip_rows: Mapping[str, Iterable[int]] | None = None,
 ) -> BackupResult:
     """Build, compress, prune, and (optionally) upload a durable backup.
 
@@ -356,6 +468,8 @@ def run_backup(
         output_dir: Local output directory (default ``config.backup.output_dir``).
         now:        Reference UTC time (injectable for tests).
         s3_client:  Optional injected S3 client (tests).
+        skip_rows:  Source rowids to leave out, per table (see
+                    :func:`build_durable_db`).
 
     Returns:
         The :class:`BackupResult`, with ``uploaded`` reflecting the outcome.
@@ -373,6 +487,7 @@ def run_backup(
         config.database.db_path,
         out_path,
         busy_timeout_ms=config.database.busy_timeout_ms,
+        skip_rows=skip_rows,
     )
 
     gz_path, bytes_raw, bytes_gz = gzip_file(out_path)

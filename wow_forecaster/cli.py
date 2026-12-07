@@ -4005,6 +4005,14 @@ def backup_durable_db_cmd(
         "--keep-local",
         help="Number of most-recent local backups to keep (default from config).",
     ),
+    skip_row: list[str] | None = typer.Option(
+        None,
+        "--skip-row",
+        help=(
+            "Leave one source row out of the copy, as TABLE:ROWID (repeatable). "
+            "For a key a damaged UNIQUE index let in twice; see docs/db-backup.md."
+        ),
+    ),
     config_path: str | None = typer.Option(
         None,
         "--config",
@@ -4025,8 +4033,15 @@ def backup_durable_db_cmd(
         wow-forecaster backup-durable-db --no-upload
         wow-forecaster backup-durable-db
         wow-forecaster backup-durable-db --keep-local 14
+        wow-forecaster backup-durable-db --skip-row daily_rollup_item:1038832
     """
-    from wow_forecaster.backup.durable_backup import run_backup
+    from wow_forecaster.backup.durable_backup import parse_skip_rows, run_backup
+
+    try:
+        skip_rows = parse_skip_rows(skip_row or [])
+    except ValueError as exc:
+        typer.echo(f"\n[ERROR] {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
     config = _load_config_or_exit(config_path)
     _configure_logging(config)
@@ -4039,6 +4054,7 @@ def backup_durable_db_cmd(
             upload=do_upload,
             keep_local=keep_local,
             output_dir=output_dir,
+            skip_rows=skip_rows,
         )
     except Exception as exc:
         typer.echo(f"\n[ERROR] backup-durable-db failed: {exc}", err=True)
@@ -4052,6 +4068,8 @@ def backup_durable_db_cmd(
         f"-> {result.bytes_gz:,} bytes gzipped"
     )
     typer.echo(f"  Tables       : {len(result.tables_copied)} ({total_rows:,} rows copied)")
+    for name, rowids in sorted(result.rows_skipped.items()):
+        typer.echo("  Skipped rows : " + ", ".join(f"{name}:{rowid}" for rowid in rowids))
     if result.uploaded:
         typer.echo(f"  Uploaded to  : {result.object_key}")
     elif not upload:

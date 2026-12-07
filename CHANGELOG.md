@@ -7,6 +7,14 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.15.0] - 2026-12-06
+
+### Fixed
+- The durable backup copies every table row by row, so a damaged index in the live database no longer rides into the backup ([#176](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/176), part of the [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175) recovery). A plain `INSERT ... SELECT *` ran as SQLite's transfer, which copied the index behind each UNIQUE constraint entry for entry, so since 2026-10-12 every nightly backup carried the broken index on `daily_rollup_item` and the verification workflow failed all 55 runs. Every index in the backup is now built from the copied rows. A source holding two rows for one key fails the build with the table named and no file written, instead of passing the duplicate into the backup. Tables without an `INTEGER PRIMARY KEY` get new rowids in the backup; their values do not change.
+
+### Added
+- `backup-durable-db --skip-row TABLE:ROWID` (repeatable) leaves one source row out of the copy, for a key a damaged index let in twice. An unknown table, an excluded observation table, or a rowid that matches no row is refused before anything is copied, and the command prints the rows it skipped. How to find the pair and which row to keep: [docs/db-backup.md](docs/db-backup.md).
+
 ## [2.14.29] - 2026-09-20
 
 ### Changed
