@@ -7,6 +7,26 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-07
+
+### Fixed
+- `backfill-rollups` no longer rewrites a date the pruner has partly deleted ([#177](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/177), part of the [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175) recovery). It upserted every date between the oldest and the newest normalized row, so a date holding only its later hours was rebuilt from them: items that still had rows got a smaller day, items with none left kept their full-day row, and the date's count dropped with nothing left to rebuild it from. Each date is now checked before it is written, and a date whose rollup holds more rows than the normalized table does is left alone and reported.
+- `backfill-rollups --batch-days 0` exits 1 with a message. It used to loop forever.
+
+### Added
+- `backfill-rollups --from-date` and `--to-date` roll up a named range. A call with both reads nothing outside it; the default range is found with two single-seek probes where one statement used to walk the realm's whole index and count every row.
+- `backfill-rollups --only-behind` writes only the dates the rollup is behind on and leaves level dates alone.
+- `backfill-rollups --dry-run` prints one line per date with its normalized row count, its rollup row count and its state: `level`, `behind`, `would shrink` or `no source rows`. With both dates given it prints the table on a database that holds no normalized rows, which is how a rebuilt file is read after a restore.
+- `rollup_gap()` in `wow_forecaster/db/rollup.py`, the check behind those states, and `start`, `end` and `only_behind` on `backfill_rollups()`, which now returns the dates it wrote and the dates it skipped. The salvage command (#178) and the drain (#179) build on both.
+- 49 tests: 48 in tests/test_db/test_rollup.py (the four states, the gap count against what the item upsert writes with an outlier and an unmapped item present, query-plan pins on the seek terms against a `DATE()`-wrapped control, bounds, a partly pruned date surviving, `only_behind`, datetime bounds, the transaction and a failed batch rolling back, and the first tests of the command itself) and a `--help` smoke entry. Twenty-six mutations of the implementation were run against them: all but one were killed at once, and the one that survived (a failed batch left its transaction open) got the test it was missing.
+- Learning bank question m03-q20 on why rewriting a partly pruned date cannot be repaired, and what the row count tells apart.
+
+### Changed
+- A `backfill-rollups` run prints the same table with each date marked written or skipped. Its `Source rows` line is the sum over the range, not a count of the whole table.
+- `backfill_rollups()` reads each date's gap and writes it inside one transaction, opened with `BEGIN IMMEDIATE` per batch, so a prune cannot land between the check and the write.
+- Bad option values (`--batch-days` below 1, a malformed or reversed date) exit 1 with a one-line `[ERROR]`, checked before the database opens.
+- CLAUDE.md states the rule under Architecture Patterns (roll a date up when it is behind, never lower its count), README gains a Rollup Repair section, and `.claude/rules/ops-health.md` no longer says the rollup UPSERTs filter on `DATE(observed_at)`, which stopped being true with #65.
+
 ## [2.15.0] - 2026-12-06
 
 ### Fixed

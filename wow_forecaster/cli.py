@@ -4472,34 +4472,106 @@ def backfill_rollups_cmd(
         None, "--realm",
         help="Realm slug (e.g. 'us'). Uses first config default if omitted.",
     ),
+    from_date: str | None = typer.Option(
+        None, "--from-date",
+        help="First date to roll up (YYYY-MM-DD). Default: the oldest normalized row.",
+    ),
+    to_date: str | None = typer.Option(
+        None, "--to-date",
+        help="Last date to roll up (YYYY-MM-DD). Default: the newest normalized row.",
+    ),
+    only_behind: bool = typer.Option(
+        False, "--only-behind",
+        help="Write only the dates that are behind, and leave level dates alone.",
+    ),
     batch_days: int = typer.Option(
         7, "--batch-days",
-        help="Number of dates to process per commit batch.",
+        help="Number of dates to process per commit batch (at least 1).",
     ),
     dry_run: bool = typer.Option(
         False, "--dry-run",
-        help="Show date range and estimated work without writing.",
+        help="Print each date's gap state and write nothing.",
     ),
     db_path: str | None = typer.Option(None, "--db-path", help="Override DB path."),
     config_path: Path | None = typer.Option(None, "--config", help="Config file path."),
 ) -> None:
-    """Backfill daily rollup tables from existing normalized observations.
+    """Roll up normalized observations into the daily rollup tables, by date.
 
-    One-time operation after migration 0008. Pre-aggregates all historical
-    data into daily_rollup_archetype and daily_rollup_item tables so that
-    build-datasets, drift detection, and chart generation read from the
-    rollup instead of scanning 110M+ raw rows.
+    Each date in the range reads one of four states, from its normalized row
+    count against daily_rollup_item:
+
+    \b
+      level           the rollup holds every normalized row
+      behind          there are normalized rows the rollup does not hold
+      would shrink    fewer normalized rows than the rollup holds
+      no source rows  no normalized rows are left for the date
+
+    Behind and level dates are written. A date that would shrink or has no
+    source rows is never written: once the pruner has taken part of a date,
+    a rollup rebuilt from what survives would lower its count. --only-behind
+    leaves level dates alone as well. --dry-run prints the table and writes
+    nothing.
 
     \b
     Examples::
 
-        wow-forecaster backfill-rollups
-        wow-forecaster backfill-rollups --batch-days 14
         wow-forecaster backfill-rollups --dry-run
+        wow-forecaster backfill-rollups --only-behind
+        wow-forecaster backfill-rollups --from-date 2026-11-01 --to-date 2026-11-07
     """
     from wow_forecaster.db.connection import get_connection
     from wow_forecaster.db.migrations import run_migrations
-    from wow_forecaster.db.rollup import backfill_rollups
+    from wow_forecaster.db.rollup import (
+        RollupGapState,
+        backfill_rollups,
+        normalized_date_range,
+        rollup_gap,
+    )
+
+    # Option errors are plain lines at exit 1, checked before the database
+    # opens. Typer's own range and type errors exit 2 in a rich panel whose
+    # wrapped text cannot be matched.
+    if batch_days < 1:
+        typer.echo(
+            f"\n[ERROR] --batch-days must be at least 1, got {batch_days}", err=True
+        )
+        raise typer.Exit(code=1)
+
+    def _parse_date(flag: str, value: str | None) -> date | None:
+        if value is None:
+            return None
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError as exc:
+            typer.echo(f"\n[ERROR] {flag} must be YYYY-MM-DD, got {value!r}", err=True)
+            raise typer.Exit(code=1) from exc
+
+    start = _parse_date("--from-date", from_date)
+    end = _parse_date("--to-date", to_date)
+    if start is not None and end is not None and start > end:
+        typer.echo("\n[ERROR] --from-date must not be after --to-date", err=True)
+        raise typer.Exit(code=1)
+
+    def _echo_table(rows: list[tuple]) -> None:
+        """Print one line per date. Each row is (gap, action or None)."""
+        header = f"  {'Date':<10}  {'Normalized':>12}  {'Rollup':>12}  {'State':<14}"
+        if any(action for _gap, action in rows):
+            header += "  Action"
+        typer.echo("\n" + header.rstrip())
+        for gap, action in rows:
+            line = (
+                f"  {gap.obs_date:<10}  {gap.normalized_rows:>12,}"
+                f"  {gap.rollup_rows:>12,}  {gap.state.value:<14}"
+            )
+            typer.echo((f"{line}  {action}" if action else line).rstrip())
+        counts = {state: 0 for state in RollupGapState}
+        for gap, _action in rows:
+            counts[gap.state] += 1
+        summary = "   ".join(
+            f"{state.value}: {n}" for state, n in counts.items() if n
+        )
+        typer.echo(f"\n  {summary}")
+        typer.echo(f"  Source rows: {sum(gap.normalized_rows for gap, _ in rows):,}")
 
     config = _load_config_or_exit(config_path)
     target_realm = realm or list(config.realms.defaults)[0]
@@ -4514,48 +4586,56 @@ def backfill_rollups_cmd(
     ) as conn:
         run_migrations(conn)
 
-        # Show date range
-        row = conn.execute(
-            """
-            SELECT date(MIN(observed_at)) AS min_d, date(MAX(observed_at)) AS max_d,
-                   COUNT(*) AS total_rows
-            FROM market_observations_normalized
-            WHERE realm_slug = ? AND is_outlier = 0
-            """,
-            (target_realm,),
-        ).fetchone()
+        # A range probe runs only for a bound the operator did not give, so a
+        # fully bounded call reads nothing but the dates it names.
+        if start is None or end is None:
+            found = normalized_date_range(conn, target_realm)
+            if found is None:
+                typer.echo(f"\n  [WARN] No normalized data for realm={target_realm}.")
+                return
+            start = start or found[0]
+            end = end or found[1]
+            if start > end:
+                typer.echo(
+                    f"\n  [WARN] No dates to roll up: {start} is after {end}."
+                    f" Normalized rows run from {found[0]} to {found[1]}."
+                )
+                return
 
-        if row is None or row[0] is None:
-            typer.echo(f"\n  [WARN] No normalized data for realm={target_realm}.")
-            return
-
-        min_d, max_d, total_rows = row[0], row[1], row[2]
-        from datetime import date as _date
-        n_days = (_date.fromisoformat(max_d) - _date.fromisoformat(min_d)).days + 1
-
-        typer.echo(f"  Date range: {min_d} -> {max_d} ({n_days} days)")
-        typer.echo(f"  Source rows: {total_rows:,}")
-        typer.echo(f"  Batch size:  {batch_days} days per commit")
+        n_days = (end - start).days + 1
+        typer.echo(f"  Date range: {start} -> {end} ({n_days} days)")
 
         if dry_run:
+            _echo_table([(gap, None) for gap in rollup_gap(conn, target_realm, start, end)])
             typer.echo("\n  [DRY RUN] No data written.")
             return
 
+        typer.echo(f"  Batch size:  {batch_days} days per commit")
         typer.echo("\n  Starting backfill...")
 
         def _progress(done: int, total: int) -> None:
             pct = done / total * 100 if total else 0
             typer.echo(f"    {done}/{total} dates ({pct:.0f}%)")
 
-        arch_total, item_total = backfill_rollups(
+        result = backfill_rollups(
             conn, target_realm,
             batch_days=batch_days,
             progress_callback=_progress,
+            start=start,
+            end=end,
+            only_behind=only_behind,
         )
+
+    rows = [(gap, "written") for gap in result.written]
+    rows += [(gap, "skipped") for gap in result.skipped]
+    _echo_table(sorted(rows, key=lambda row: row[0].obs_date))
 
     typer.echo(
         f"\n[OK] backfill-rollups complete."
-        f"  archetype rows: {arch_total:,}  |  item rows: {item_total:,}"
+        f"  dates written: {len(result.written)}"
+        f"  |  skipped: {len(result.skipped)}"
+        f"  |  archetype rows: {result.archetype_rows:,}"
+        f"  |  item rows: {result.item_rows:,}"
     )
 
 

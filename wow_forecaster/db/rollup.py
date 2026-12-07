@@ -20,6 +20,13 @@ wrapping the column in ``DATE()`` there would force a table scan (issue #65).
 ``DATE(mon.observed_at)`` stays in the SELECT list and GROUP BY only, where it
 cannot affect index use, and with the range covering exactly one date it
 produces the same single group the old equality predicate did.
+
+A date is rolled up when it is behind and never when the write would lower its
+count (issue #177). ``rollup_gap`` compares a date's non-outlier normalized
+rows with ``SUM(obs_count)`` in ``daily_rollup_item``. Once the pruner has
+taken part of a date, the rows that survive describe a smaller day, and
+an UPSERT can replace an item's row but cannot remove the row of an item
+whose observations are all gone. ``backfill_rollups`` refuses such a date.
 """
 
 from __future__ import annotations
@@ -27,7 +34,9 @@ from __future__ import annotations
 import logging
 import sqlite3
 from collections.abc import Callable
-from datetime import date, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from enum import Enum
 
 logger = logging.getLogger(__name__)
 
@@ -208,69 +217,268 @@ def upsert_rollups_for_date(
     return arch, item
 
 
+# ── Gap check (issue #177) ────────────────────────────────────────────────────
+
+
+class RollupGapState(str, Enum):
+    """How a date's item rollup stands against its normalized rows."""
+
+    LEVEL = "level"
+    BEHIND = "behind"
+    WOULD_SHRINK = "would shrink"
+    NO_SOURCE_ROWS = "no source rows"
+
+
+@dataclass(frozen=True)
+class RollupGap:
+    """One date's non-outlier normalized row count against its item rollup."""
+
+    obs_date: str
+    normalized_rows: int
+    rollup_rows: int
+    state: RollupGapState
+
+
+# Its own statement on purpose. It repeats the item UPSERT's filter and its
+# half-open range so the count is the SUM(obs_count) that statement writes, but
+# the two share no text: a line inside both UPSERTs is a learning-bank anchor.
+_GAP_NORMALIZED_SQL = """
+SELECT COUNT(*)
+FROM market_observations_normalized
+WHERE is_outlier  = 0
+  AND realm_slug  = ?
+  AND observed_at >= ?
+  AND observed_at <  DATE(?, '+1 day')
+"""
+
+_GAP_ROLLUP_SQL = """
+SELECT COALESCE(SUM(obs_count), 0)
+FROM daily_rollup_item
+WHERE realm_slug = ?
+  AND obs_date   = ?
+"""
+
+# One aggregate per statement: SQLite answers MIN or MAX of an indexed column
+# with a single seek only when it is the query's one aggregate (issue #59).
+_RANGE_MIN_SQL = """
+SELECT MIN(observed_at)
+FROM market_observations_normalized
+WHERE realm_slug = ? AND is_outlier = 0
+"""
+
+_RANGE_MAX_SQL = """
+SELECT MAX(observed_at)
+FROM market_observations_normalized
+WHERE realm_slug = ? AND is_outlier = 0
+"""
+
+
+def _as_date(value: str | date, name: str) -> date:
+    """Coerce a bound to a plain date.
+
+    A datetime is a date, and its str() carries a time of day: bound as an
+    obs_date it matches no rollup row, so the date would read behind forever.
+    A string must be YYYY-MM-DD (date.fromisoformat also takes 20261107).
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be YYYY-MM-DD, got {value!r}") from exc
+
+
+def _dates(first: date, last: date) -> list[date]:
+    return [first + timedelta(days=n) for n in range((last - first).days + 1)]
+
+
+def _gap_for_date(conn: sqlite3.Connection, realm_slug: str, d: date) -> RollupGap:
+    day = d.isoformat()
+    normalized = int(
+        conn.execute(_GAP_NORMALIZED_SQL, (realm_slug, day, day)).fetchone()[0]
+    )
+    rolled_up = int(conn.execute(_GAP_ROLLUP_SQL, (realm_slug, day)).fetchone()[0])
+
+    if normalized == 0:
+        # Checked first: a pruned date still has its rollup and is not level.
+        state = RollupGapState.NO_SOURCE_ROWS
+    elif normalized == rolled_up:
+        state = RollupGapState.LEVEL
+    elif normalized > rolled_up:
+        state = RollupGapState.BEHIND
+    else:
+        state = RollupGapState.WOULD_SHRINK
+    return RollupGap(day, normalized, rolled_up, state)
+
+
+def rollup_gap(
+    conn: sqlite3.Connection,
+    realm_slug: str,
+    start: str | date,
+    end: str | date,
+) -> list[RollupGap]:
+    """Compare normalized rows with the item rollup, one entry per date.
+
+    Each date from ``start`` to ``end`` inclusive reads one of four states:
+
+    - ``level``: the rollup holds exactly the non-outlier normalized rows.
+    - ``behind``: more normalized rows than the rollup holds, or no rollup.
+    - ``would shrink``: fewer normalized rows than the rollup, above zero.
+    - ``no source rows``: no normalized rows, whatever the rollup holds.
+
+    Only the item rollup is read. That is sound because the item upsert is
+    the last write for a date, so a level item rollup has an archetype rollup
+    written from the same rows behind it.
+
+    Raises:
+        ValueError: A bound is not a date or ``YYYY-MM-DD``, or ``start`` is
+            after ``end``.
+    """
+    first = _as_date(start, "start")
+    last = _as_date(end, "end")
+    if first > last:
+        raise ValueError(f"start {first} is after end {last}")
+    return [_gap_for_date(conn, realm_slug, d) for d in _dates(first, last)]
+
+
+def normalized_date_range(
+    conn: sqlite3.Connection,
+    realm_slug: str,
+) -> tuple[date, date] | None:
+    """First and last dates holding non-outlier normalized rows, or None.
+
+    observed_at is zero-padded ISO-8601 text, so its first ten characters
+    are the date and the lexicographic MIN and MAX are the chronological ones.
+    """
+    oldest = conn.execute(_RANGE_MIN_SQL, (realm_slug,)).fetchone()[0]
+    if oldest is None:
+        return None
+    newest = conn.execute(_RANGE_MAX_SQL, (realm_slug,)).fetchone()[0]
+    return date.fromisoformat(oldest[:10]), date.fromisoformat(newest[:10])
+
+
+@dataclass(frozen=True)
+class BackfillResult:
+    """What one ``backfill_rollups`` call wrote and what it left alone.
+
+    ``written`` and ``skipped`` carry each date's gap as it was read before
+    the write. ``skipped`` holds every date in the range that was not written,
+    and its state says why.
+    """
+
+    archetype_rows: int = 0
+    item_rows: int = 0
+    written: tuple[RollupGap, ...] = ()
+    skipped: tuple[RollupGap, ...] = ()
+
+
 def backfill_rollups(
     conn: sqlite3.Connection,
     realm_slug: str,
     batch_days: int = 7,
     progress_callback: Callable[[int, int], None] | None = None,
-) -> tuple[int, int]:
-    """Full backfill of both rollup tables from existing normalized data.
+    *,
+    start: str | date | None = None,
+    end: str | date | None = None,
+    only_behind: bool = False,
+) -> BackfillResult:
+    """Roll up a range of dates, never lowering a date's count.
 
-    Processes dates in batches to avoid holding large transactions.
+    A date is written when it is behind, and when it is level unless
+    ``only_behind`` is set. A date that would shrink or has no source rows is
+    never written: the rows that survive a prune describe a smaller day, and
+    the upsert cannot remove the rows of items that are gone.
+
+    The gap read and the write share one transaction. Each batch opens with
+    ``BEGIN IMMEDIATE``, so no other writer can delete normalized rows between
+    a date's gap read and its upsert. A caller already inside a transaction
+    keeps its own.
 
     Args:
         conn:              Open SQLite connection.
-        realm_slug:        Realm to backfill.
-        batch_days:        Number of dates to process per commit.
+        realm_slug:        Realm to roll up.
+        batch_days:        Number of dates per commit, at least 1.
         progress_callback: Optional ``fn(dates_done, total_dates)`` for progress.
+        start:             First date, inclusive. Default: the oldest
+                           normalized row.
+        end:               Last date, inclusive. Default: the newest
+                           normalized row.
+        only_behind:       Leave level dates alone as well.
 
     Returns:
-        Tuple of (total_archetype_rows, total_item_rows).
+        A ``BackfillResult``. It is empty when a bound is missing and there
+        are no normalized rows, or when a derived bound leaves no dates.
+
+    Raises:
+        ValueError: ``batch_days`` is below 1, a bound is malformed, or two
+            explicit bounds are in the wrong order.
     """
-    # Find date range in normalized data
-    row = conn.execute(
-        """
-        SELECT date(MIN(observed_at)) AS min_d, date(MAX(observed_at)) AS max_d
-        FROM market_observations_normalized
-        WHERE realm_slug = ? AND is_outlier = 0
-        """,
-        (realm_slug,),
-    ).fetchone()
+    if batch_days < 1:
+        raise ValueError(f"batch_days must be at least 1, got {batch_days}")
 
-    if row is None or row[0] is None:
-        logger.warning("No normalized data found for realm=%s", realm_slug)
-        return 0, 0
+    first = _as_date(start, "start") if start is not None else None
+    last = _as_date(end, "end") if end is not None else None
+    if first is not None and last is not None and first > last:
+        raise ValueError(f"start {first} is after end {last}")
 
-    min_d = date.fromisoformat(row[0])
-    max_d = date.fromisoformat(row[1])
-    total_days = (max_d - min_d).days + 1
+    # With both bounds given, no range probe runs at all.
+    if first is None or last is None:
+        found = normalized_date_range(conn, realm_slug)
+        if found is None:
+            logger.warning("No normalized data found for realm=%s", realm_slug)
+            return BackfillResult()
+        first = first or found[0]
+        last = last or found[1]
+        if first > last:
+            logger.warning(
+                "No dates to roll up for realm=%s: %s is after %s",
+                realm_slug, first, last,
+            )
+            return BackfillResult()
+
+    dates = _dates(first, last)
+    total_days = len(dates)
 
     logger.info(
         "Backfilling rollups for realm=%s: %s -> %s (%d days)",
-        realm_slug, min_d, max_d, total_days,
+        realm_slug, first, last, total_days,
     )
 
     total_arch = 0
     total_item = 0
-    dates_done = 0
+    written: list[RollupGap] = []
+    skipped: list[RollupGap] = []
 
-    current = min_d
-    while current <= max_d:
-        batch_end = min(current + timedelta(days=batch_days - 1), max_d)
+    for offset in range(0, total_days, batch_days):
+        batch = dates[offset:offset + batch_days]
 
-        # Process each date in the batch
-        d = current
-        while d <= batch_end:
-            d_str = d.isoformat()
-            arch = conn.execute(_UPSERT_ARCHETYPE_SQL, (realm_slug, d_str, d_str)).rowcount
-            item = conn.execute(_UPSERT_ITEM_SQL, (realm_slug, d_str, d_str)).rowcount
-            total_arch += arch
-            total_item += item
-            dates_done += 1
-            d += timedelta(days=1)
+        opened_here = not conn.in_transaction
+        if opened_here:
+            conn.execute("BEGIN IMMEDIATE")
+        committed = False
+        try:
+            for d in batch:
+                gap = _gap_for_date(conn, realm_slug, d)
+                owed = gap.state is RollupGapState.BEHIND or (
+                    gap.state is RollupGapState.LEVEL and not only_behind
+                )
+                if not owed:
+                    skipped.append(gap)
+                    continue
+                # Archetype first, item last: rollup_gap reads the item rollup.
+                params = (realm_slug, gap.obs_date, gap.obs_date)
+                total_arch += conn.execute(_UPSERT_ARCHETYPE_SQL, params).rowcount
+                total_item += conn.execute(_UPSERT_ITEM_SQL, params).rowcount
+                written.append(gap)
+            conn.commit()
+            committed = True
+        finally:
+            if opened_here and not committed:
+                conn.rollback()
 
-        conn.commit()
-
+        dates_done = offset + len(batch)
         if progress_callback:
             progress_callback(dates_done, total_days)
 
@@ -279,10 +487,14 @@ def backfill_rollups(
             dates_done, total_days, total_arch, total_item,
         )
 
-        current = batch_end + timedelta(days=1)
-
     logger.info(
-        "Backfill complete: %d archetype rows, %d item rows",
-        total_arch, total_item,
+        "Backfill complete: %d archetype rows, %d item rows, "
+        "%d dates written, %d skipped",
+        total_arch, total_item, len(written), len(skipped),
     )
-    return total_arch, total_item
+    return BackfillResult(
+        archetype_rows=total_arch,
+        item_rows=total_item,
+        written=tuple(written),
+        skipped=tuple(skipped),
+    )

@@ -877,3 +877,59 @@ in q14 a merge problem instead of an idempotent replace.
 source = "wow_forecaster/db/rollup.py"
 anchor = "rollup instead of scanning the full 110M-row normalized table."
 see_also = ["wow_forecaster/governance/pruner.py", "PLAN.md"]
+
+[[question]]
+id = "m03-q20"
+kind = "mcq"
+prompt = """
+q15 calls re-running a date's upsert a zero-delta write. Issue #177 found the
+case where it is not.
+
+The pruner deletes everything older than its cutoff date, working through the
+rows in hour slices under a row budget. A prune that stops part way (the budget,
+a failing slice, a crash) leaves the oldest date in the normalized table holding
+only its later hours. That date's rollup was written while the day was whole.
+
+Before #177, backfill-rollups upserted every date between the oldest and the
+newest normalized row, that one included. What did the oldest date's rollup hold
+afterwards?
+"""
+answer = """
+A mix that describes no real day, with a lower count than before and no way back.
+
+Follow the statement. The item upsert is INSERT ... SELECT ... GROUP BY item_id
+with ON CONFLICT DO UPDATE. It emits one group per item that still has rows, so
+every such item's rollup row is replaced by aggregates of the surviving hours:
+a smaller obs_count, a different mean. An item whose rows are all gone produces
+no group, the conflict clause never fires for it, and its full-day row stays
+exactly as it was. The date now holds partial-day rows beside full-day rows.
+
+Nothing can repair it afterwards. The rollup is the durable layer (q18)
+precisely because its source is deleted, so the full-day numbers that were just
+overwritten existed nowhere else.
+
+"Idempotent" in q15 was always short for "idempotent while the source rows are
+unchanged". Inside the orchestrator's two-date loop that holds, because yesterday
+and today are far from the retention boundary. A backfill walks to the boundary,
+where the source is being taken away.
+
+The fix is a check before the write. rollup_gap compares a date's non-outlier
+normalized row count with SUM(obs_count) in daily_rollup_item and reads one of
+four states: level, behind, would shrink, no source rows. A date is written when
+it is behind, and never when the write would lower its count. Zero normalized
+rows reads as no source rows, not as level, because a fully pruned date still
+has its rollup and the two must not be confused.
+
+The count is the right witness for a reason worth keeping: rows only arrive or
+get pruned, so a date's count moves up when the rollup is owed something and down
+when the source is going away. One integer per date separates the two.
+"""
+options = [
+  { text = "A mix: items that still had rows were rewritten from the surviving hours, items with none left kept their full-day row, and the date's count dropped with nothing to rebuild it from", correct = true },
+  { text = "The same rows as before, because the upsert is idempotent", note = "Idempotent against unchanged source rows. The statement recomputes from what is in the normalized table now, and the pruner changed what is there." },
+  { text = "A consistent rollup of the surviving hours, every item's row describing the part of the day that was left", note = "That would need a delete. The SELECT only emits groups that have rows, so ON CONFLICT never fires for an item with none left, and its full-day row stays beside the rewritten ones." },
+  { text = "Nothing changed, because the pruner removes a date's rollup rows together with its normalized rows", note = "The pruner never touches the rollup tables, which is what makes them the durable layer. That durability is exactly what a rewrite from a partial day throws away." },
+]
+source = "wow_forecaster/db/rollup.py"
+anchor = "an UPSERT can replace an item's row but cannot remove the row of an item"
+see_also = ["wow_forecaster/governance/pruner.py", "wow_forecaster/cli.py"]
