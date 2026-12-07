@@ -179,7 +179,7 @@ tests/
 | ML | **LightGBM** | Fast training, handles mixed types, interpretable feature importances |
 | HTTP | **httpx** | Async-capable, used for Blizzard OAuth2 + API calls |
 | Reporting | **CLI-first + optional Streamlit** | Terminal reports work headlessly; Streamlit is zero-cost when not needed |
-| Tests | **pytest** | Standard; 1,663 tests across 23 groups |
+| Tests | **pytest** | Standard; 1,842 tests across 24 groups |
 
 ### Transfer Learning Architecture
 
@@ -724,7 +724,7 @@ Freshness badges: Every tab shows a green/orange/red badge (`FRESH` / `STALE` / 
 ## Running Tests
 
 ```bash
-# All 1,663 tests
+# All 1,842 tests
 pytest
 
 # With coverage

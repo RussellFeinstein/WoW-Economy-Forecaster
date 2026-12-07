@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.16.0] - 2026-12-07
+
 ### Fixed
 - `backfill-rollups` no longer rewrites a date the pruner has partly deleted ([#177](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/177), part of the [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175) recovery). It upserted every date between the oldest and the newest normalized row, so a date holding only its later hours was rebuilt from them: items that still had rows got a smaller day, items with none left kept their full-day row, and the date's count dropped with nothing left to rebuild it from. Each date is now checked before it is written, and a date whose rollup holds more rows than the normalized table does is left alone and reported.
 - `backfill-rollups --batch-days 0` exits 1 with a message. It used to loop forever.
