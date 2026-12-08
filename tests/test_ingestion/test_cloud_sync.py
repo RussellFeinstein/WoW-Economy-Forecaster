@@ -17,6 +17,7 @@ import inspect
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1486,29 +1487,60 @@ class TestLedgerRunId:
         lock = Path(drain.db).parent / ".hourly.lock"
         events: list[tuple[str, bool, int]] = []
         real_persist = SyncSnapshotsStage._persist_run
+        real_select = SyncSnapshotsStage._select
         real_normalize = SyncSnapshotsStage._normalize
 
+        def note(name: str) -> None:
+            events.append((name, lock.exists(), len(drain.stub.get_keys) - already))
+
         def persist(self, run):
-            events.append(("run row", lock.exists(), len(drain.stub.get_keys) - already))
+            note("run row")
             return real_persist(self, run)
 
+        def select(self, *args, **kwargs):
+            note("select")
+            return real_select(self, *args, **kwargs)
+
         def normalize(self):
-            events.append(("normalize", lock.exists(), len(drain.stub.get_keys) - already))
+            note("normalize")
             return real_normalize(self)
 
         monkeypatch.setattr(SyncSnapshotsStage, "_persist_run", persist)
+        monkeypatch.setattr(SyncSnapshotsStage, "_select", select)
         monkeypatch.setattr(SyncSnapshotsStage, "_normalize", normalize)
         drain.run()
 
-        # The first write is under the lock with nothing normalized and
-        # nothing downloaded.  The second is the stage wrapper's, after the
-        # lock is gone, so "under the lock every time" would be wrong.
+        # The first write is under the lock, ahead of the coverage read, with
+        # nothing normalized and nothing downloaded.  The second is the stage
+        # wrapper's, after the lock is gone, so "under the lock every time"
+        # would be wrong.
         assert events == [
             ("run row", True, 0),
+            ("select", True, 0),
             ("normalize", True, 0),
             ("normalize", True, 1),
             ("run row", False, 1),
         ]
+
+    def test_a_call_with_nothing_to_do_still_writes_its_run_row_inside_the_lock(
+        self, drain, monkeypatch
+    ):
+        from wow_forecaster.pipeline.sync_stage import SyncSnapshotsStage
+
+        lock = Path(drain.db).parent / ".hourly.lock"
+        written_under_lock: list[bool] = []
+        real_persist = SyncSnapshotsStage._persist_run
+
+        def persist(self, run):
+            written_under_lock.append(lock.exists())
+            return real_persist(self, run)
+
+        monkeypatch.setattr(SyncSnapshotsStage, "_persist_run", persist)
+        drain.run()
+
+        # Not only a call with work: a call killed while it was still looking
+        # leaves a row too.
+        assert written_under_lock == [True, False]
 
     def test_a_call_that_cannot_write_its_run_row_ingests_nothing(
         self, drain, monkeypatch, caplog
@@ -1525,7 +1557,7 @@ class TestLedgerRunId:
 
         monkeypatch.setattr(RunMetadataRepository, "insert_run", refuse)
         with caplog.at_level("ERROR"):
-            with pytest.raises(RuntimeError, match="run row could not be written"):
+            with pytest.raises(RuntimeError, match="run row could not be written") as raised:
                 drain.run()
 
         assert drain.stub.get_keys == downloaded
@@ -1533,8 +1565,88 @@ class TestLedgerRunId:
         # The row the earlier call left is not touched either.
         assert (_sql(drain.db, _UNPROCESSED), _sql(drain.db, _NORMALIZED)) == ([(1,)], [(0,)])
         assert not lock.exists()
-        # The raise cannot carry the cause, so the log line above it has to.
+        # The raise cannot carry the cause, so it names the log line that
+        # does, by the words that line starts with.  The log goes to stdout
+        # and a file and the error to stderr, so "the line above" is no help.
+        assert "Failed to persist RunMetadata" in str(raised.value)
+        assert "Failed to persist RunMetadata" in caplog.text
         assert "database is locked" in caplog.text
+
+    def test_a_repair_only_call_that_cannot_write_its_run_row_touches_nothing(
+        self, drain, monkeypatch
+    ):
+        from wow_forecaster.db.repositories.forecast_repo import RunMetadataRepository
+
+        # Rows an earlier call left and nothing new to select: the rerun
+        # after a crash.  It normalizes and rolls up, so it needs the check
+        # as much as a call that ingests.
+        _die_in_normalize(drain, monkeypatch, RuntimeError("killed after ingest"), _at(3))
+
+        def refuse(self, run):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(RunMetadataRepository, "insert_run", refuse)
+        with pytest.raises(RuntimeError, match="run row could not be written"):
+            drain.run()
+
+        assert (_sql(drain.db, _UNPROCESSED), _sql(drain.db, _NORMALIZED)) == ([(1,)], [(0,)])
+        assert _counts(drain.db, TODAY) == (0, 0)
+
+    def test_a_run_row_whose_commit_fails_stops_the_call(self, drain, monkeypatch):
+        from wow_forecaster.db import connection
+
+        # The insert runs and the commit does not: a write error or a full
+        # disk.  The id came back from the insert, and no row is behind it.
+        drain.add(_at(3))
+        real_connection = connection.get_connection
+        opened: list[int] = []
+
+        @contextmanager
+        def first_commit_fails(*args, **kwargs):
+            opened.append(1)
+            with real_connection(*args, **kwargs) as conn:
+                yield conn
+                if len(opened) == 1:
+                    raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(connection, "get_connection", first_commit_fails)
+        with pytest.raises(RuntimeError, match="run row could not be written"):
+            drain.run()
+
+        assert drain.stub.get_keys == []
+        assert _sql(drain.db, _LEDGER_ROWS) == [(0,)]
+        assert _sql(drain.db, "SELECT COUNT(*) FROM market_observations_raw;") == [(0,)]
+
+    def test_a_refusal_whose_last_write_succeeds_leaves_a_row_that_says_when_it_failed(
+        self, drain, monkeypatch
+    ):
+        from wow_forecaster.db.repositories.forecast_repo import RunMetadataRepository
+
+        # The database clears between the early write and the wrapper's write
+        # at the end, so the refused call does get a run row.  Its message
+        # must not say that row could not be written.
+        drain.add(_at(3))
+        real_insert = RunMetadataRepository.insert_run
+        attempts: list[int] = []
+
+        def refuse_once(self, run):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return real_insert(self, run)
+
+        monkeypatch.setattr(RunMetadataRepository, "insert_run", refuse_once)
+        with pytest.raises(RuntimeError, match="run row could not be written"):
+            drain.run()
+
+        rows = _sql(
+            drain.db,
+            "SELECT status, rows_processed, error_message FROM run_metadata "
+            "WHERE pipeline_stage = 'sync_snapshots';",
+        )
+        assert [(status, count) for status, count, _ in rows] == [("failed", 0)]
+        assert "at the start of the call" in rows[0][2]
+        assert drain.stub.get_keys == []
 
     def test_a_dry_run_writes_no_ledger_row_and_one_run_row(self, drain):
         # Green before the fix as well: a dry run takes no lock and gets no
