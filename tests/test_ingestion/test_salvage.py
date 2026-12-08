@@ -211,9 +211,38 @@ class TestSkippedDates:
         assert hours_held(target) == {hour_key(0, 5): 2}
         assert result.dates[0].skipped is False
 
+    def test_a_rolled_up_date_the_ledger_has_no_capture_for_is_skipped(self, pair):
+        """Nothing on record means nothing to salvage and nothing to hold the rollup against."""
+        source, target = pair
+        add_history(target, 0, [100.0] * 6)
+        add_capture(source, hour_key(1, 5), [100.0, 101.0])     # the source starts a day later
+
+        result = _salvage(pair, until=day(2))
+
+        day_zero = [d for d in result.dates if d.obs_date == day(0).isoformat()]
+        assert [(d.skipped, d.thin_rollup) for d in day_zero] == [(True, None)]
+        assert sorted(hours_held(target)) == [hour_key(1, 5)]
+
 
 class TestThinRollups:
     """One stray rollup row is the shape of #165, not a date already salvaged."""
+
+    @pytest.mark.parametrize(
+        ("rollup", "captured", "skipped"),
+        [(2, 200, True), (1, 101, False)],
+        ids=["exactly a hundredth is a salvaged date", "one row under it is not"],
+    )
+    def test_the_line_is_a_hundredth_of_the_rows_on_record(
+        self, pair, rollup, captured, skipped
+    ):
+        source, target = pair
+        add_history(target, 0, [100.0] * rollup)
+        add_capture(source, hour_key(0, 5), [100.0 + n / 100 for n in range(captured)])
+
+        result = _salvage(pair)
+
+        assert result.dates[0].skipped is skipped
+        assert bool(hours_held(target)) is not skipped
 
     def test_one_stray_rollup_row_does_not_skip_the_date(self, pair):
         source, target = pair
@@ -327,6 +356,16 @@ class TestRowCheck:
     )
     def test_a_utc_date_passes_in_every_shape_it_is_stored_in(self, check, moment):
         assert check(observed_at=moment) is None
+
+    def test_a_date_refused_once_is_refused_again(self, check):
+        """The check remembers the last date it passed, never one it refused.
+
+        Every row of a capture carries one timestamp, so the last one that
+        parsed is not parsed again. Remembered a line too early, a date with a
+        bad offset would be refused on its first row and passed on its second.
+        """
+        bad = "2026-03-15T05:16:23+08:00"
+        assert [check(observed_at=bad), check(observed_at=bad)] == ["date not in UTC"] * 2
 
     def test_the_copied_columns_are_every_column_but_two(self, pair):
         conn = sqlite3.connect(str(pair[1]))
@@ -480,10 +519,33 @@ class TestDamageInTheNewFile:
 
         assert result.stopped is None
         assert result.dates[0].dropped == {reason: 1}
+        assert result.dates[0].rows_normalized == 2
         assert hours_held(target) == {key: 2}
         assert unprocessed_count(target) == 0
         assert gap_state(target) == "level"
         assert result.exit_code == 1
+
+    def test_rows_the_first_attempt_got_through_are_still_counted(self, pair):
+        """Normalize commits batch by batch, so it can get rows through before the bad one.
+
+        With batches of two, the first attempt normalizes the two sound rows
+        and raises on the third. The second attempt finds nothing left, and
+        its own count of zero is not the date's.
+        """
+        source, target = pair
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0])
+        add_rows(target, key, [100.0, 101.0])
+        add_damaged_row(target, key, faction="neutrah")
+
+        result = _mod().salvage_observations(
+            config_for(target, normalize_batch_size=2),
+            from_db=str(source), since=day(0), until=day(1), db_path=str(target),
+        )
+
+        assert result.dates[0].rows_normalized == 2
+        assert result.dates[0].dropped == {"unknown faction": 1}
+        assert result.stopped is None
 
     def test_a_normalize_failure_with_sound_rows_still_stops(self, pair, monkeypatch):
         from wow_forecaster.pipeline.normalize import NormalizeStage
@@ -641,6 +703,20 @@ class TestCounts:
         assert hours_held(target) == {five: 2, six: 2}
         assert result.exit_code == 0
 
+    def test_rows_of_another_source_are_left_out_of_the_comparison(self, pair):
+        """The count is the ingest run's. Rows another writer put in the hour are not in it."""
+        source, target = pair
+        key = hour_key(0, 5)
+        add_capture(source, key, [100.0, 101.0])
+        add_damaged_row(source, key, source="auctionator_posting")   # valid, not the capture's
+
+        result = _salvage(pair)
+
+        hour = _hours(result)[key]
+        assert (hour.outcome, hour.rows_read, hour.other_source_rows) == ("ok", 3, 1)
+        assert hours_held(target) == {key: 3}
+        assert result.exit_code == 0
+
 
 class TestOldestRow:
     """When the oldest row cannot be established, ``--since`` stands in for it."""
@@ -705,6 +781,18 @@ class TestOldestRow:
         assert _outcomes(result).get(hour_key(0, 7)) == "missing"
         assert "--since is taken as the start" in result.start_note
         assert result.exit_code == 1
+
+    def test_an_allocation_failure_reading_the_oldest_row_is_unreadable_too(self):
+        """SQLite reports an allocation it cannot make as MemoryError, not sqlite3.Error."""
+
+        class Refusing:
+            def execute(self, *args):
+                raise MemoryError("out of memory")
+
+        since, oldest_hour, note = _mod()._starting_point(Refusing(), day(0))
+
+        assert (since, oldest_hour) == (day(0), f"{day(0).isoformat()}T00")
+        assert "--since is taken as the start" in note
 
 
 class TestStoppedRunsReport:
@@ -820,6 +908,20 @@ class TestSourceReadFails:
         assert _outcomes(result)[hour_key(0, 5)] == "raising"
         assert hours_held(target) == {hour_key(0, 6): 2}
         assert result.exit_code == 1
+
+    def test_an_allocation_failure_in_the_probe_is_its_error_text(self):
+        """The probe reads the damaged file too, before any row is asked for.
+
+        It hands back the error as text, which is what makes the hour raising.
+        """
+
+        class Refusing:
+            def execute(self, *args):
+                raise MemoryError
+
+        probed = _mod()._probe_source(Refusing(), *slice_bounds(hour_key(0, 5)))
+
+        assert probed == "MemoryError"
 
 
 class TestTargetFails:
@@ -981,13 +1083,33 @@ class TestRefusals:
 
         assert run_rows(target, STAGE) == []
 
-    def test_a_source_with_no_index_on_observed_at_is_refused(self, pair):
-        """Without one, every hour probe would scan the whole raw table."""
+    @pytest.mark.parametrize(
+        "instead",
+        [
+            [],
+            ["CREATE INDEX on_another_column ON market_observations_raw(item_id);"],
+            [
+                "CREATE INDEX on_part_of_it ON market_observations_raw(observed_at) "
+                "WHERE is_processed = 0;"
+            ],
+        ],
+        ids=["none on it", "one on another column", "only a partial one on it"],
+    )
+    def test_a_source_with_no_index_on_observed_at_is_refused(self, pair, instead):
+        """Without one, every hour probe would scan the whole raw table.
+
+        The index the schema leaves behind is partial, so the first case alone
+        cannot tell a check that takes any index from one that reads the
+        column, or one that reads the column from one that also asks whether
+        the index covers the table.
+        """
         source, target = pair
         mod = _mod()
         add_capture(source, hour_key(0, 5), [100.0, 101.0])
         conn = sqlite3.connect(str(source))
         conn.execute("DROP INDEX idx_obs_raw_observed;")
+        for statement in instead:
+            conn.execute(statement)
         conn.commit()
         conn.close()
 
@@ -1198,6 +1320,17 @@ class TestLimitDays:
         assert sorted(hours_held(target)) == [hour_key(0, 5)]
         assert result.dates_remaining == 2
         assert result.exit_code == 0
+
+    def test_limit_days_counts_the_dates_that_had_work(self, pair):
+        """A date with nothing to do does not use up the limit."""
+        source, target = pair
+        add_capture(source, hour_key(1, 5), [100.0, 101.0])
+        add_capture(source, hour_key(2, 5), [100.0, 101.0])
+
+        result = _salvage(pair, until=day(3), limit_days=1)
+
+        assert sorted(hours_held(target)) == [hour_key(1, 5)]
+        assert result.dates_remaining == 1
 
 
 class TestReport:

@@ -21,6 +21,7 @@ from tests.test_ingestion.salvage_helpers import (
     add_ledger,
     add_rows,
     day,
+    garble_index_root_page,
     hour_key,
     hours_held,
     make_pair,
@@ -105,6 +106,7 @@ class TestRuns:
         assert hours_held(target) == {hour_key(0, 5): 2}
         line = [text for text in result.output.splitlines() if day(0).isoformat() in text]
         assert line and "level" in line[-1], result.output
+        assert "| flagged, not rolled up 0 |" in line[-1], result.output
         assert "[OK] salvage-observations complete." in result.output
 
     def test_hours_to_review_exit_one_and_are_listed(self, pair):
@@ -114,7 +116,13 @@ class TestRuns:
         result = _invoke(target, *_range(source))
 
         assert result.exit_code == 1, result.output
-        assert f"{hour_key(0, 5)} mismatch" in result.output
+        # The whole printed line. The run's log goes to the same output and
+        # says "<hour> mismatch" too, which is all this used to look for.
+        assert "  Hours to read:" in result.output
+        assert (
+            f"    {hour_key(0, 5)} mismatch | read 3 | copied 3 | count on record 5"
+            in result.output
+        )
         assert "salvage-observations finished with 1 hour" in result.output
         assert "stopped" not in result.output
 
@@ -188,6 +196,39 @@ class TestRuns:
         assert "salvage-observations stopped: normalize is down" in result.output
         assert result.exit_code == 1, result.output
 
+    def test_a_count_that_cannot_be_read_is_printed_as_not_read(self, pair, monkeypatch):
+        from wow_forecaster.pipeline import salvage_stage
+        from wow_forecaster.pipeline.normalize import NormalizeStage
+
+        source, target = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+
+        def no_normalize(self, **kwargs):
+            raise RuntimeError("normalize is down")
+
+        def no_count(self):
+            raise sqlite3.DatabaseError("database disk image is malformed")
+
+        monkeypatch.setattr(NormalizeStage, "run", no_normalize)
+        monkeypatch.setattr(salvage_stage.SalvageObservationsStage, "_read_leftovers", no_count)
+
+        result = _invoke(target, *_range(source))
+
+        assert "Unprocessed left : not read" in result.output
+        assert "Unprocessed left : 0" not in result.output
+        assert "salvage-observations stopped: normalize is down" in result.output
+
+    def test_a_dry_run_that_fails_reads_as_stopped(self, pair):
+        source, target = pair
+        add_capture(source, hour_key(0, 5), [100.0, 101.0])
+        garble_index_root_page(target, "idx_obs_raw_observed")
+
+        result = _invoke(target, *_range(source), "--dry-run")
+
+        assert result.exit_code == 1, result.output
+        assert "salvage-observations stopped: database disk image is malformed" in result.output
+        assert "[DRY RUN] No data written." in result.output
+
     def test_a_thin_rollup_is_named_on_its_date(self, pair):
         source, target = pair
         add_history(target, 0, [100.0])
@@ -218,7 +259,7 @@ class TestRuns:
         result = _invoke(target, *_range(source))
 
         assert "--since is taken as the start" in result.output
-        assert f"{hour_key(0, 7)} missing" in result.output
+        assert f"    {hour_key(0, 7)} missing | count on record 4" in result.output
         assert result.exit_code == 1, result.output
 
     def test_limit_days_reports_the_dates_left(self, pair):

@@ -35,6 +35,7 @@ _normalize_batch():
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import statistics
 from contextlib import contextmanager
@@ -716,15 +717,15 @@ def _as_of_db(tmp_path) -> str:
 
 def _add_pending(
     conn: sqlite3.Connection, obs_id: int, day: str, price_gold: float,
-    item_id: int = 1001,
+    item_id: int = 1001, hour: int = 12,
 ) -> None:
-    """One unprocessed raw row at 12:16 UTC on ``day``."""
+    """One unprocessed raw row at 16 past ``hour`` UTC on ``day``, midday by default."""
     conn.execute(
         "INSERT INTO market_observations_raw "
         "(obs_id, item_id, realm_slug, observed_at, source, "
         " min_buyout_raw, num_auctions, is_processed) "
         "VALUES (?, ?, 'us', ?, 'blizzard_api', ?, 1, 0);",
-        (obs_id, item_id, f"{day}T12:16:00+00:00", int(price_gold * 10_000)),
+        (obs_id, item_id, f"{day}T{hour:02d}:16:00+00:00", int(price_gold * 10_000)),
     )
 
 
@@ -910,11 +911,19 @@ class TestNormalizeAsOf:
         assert run.rows_processed == 2
 
     def test_a_datetime_is_read_as_its_date(self, tmp_path):
+        """05:16 on the date still means the whole date.
+
+        The rows that tell are one from 01:16 that day, which is in, and one
+        from 02:16 the next day, which is out. Rows at midday cannot: bounds
+        built from the datetime itself hold them just the same, and a fixture
+        of nothing else let that mistake through a mutation run.
+        """
         db_path = _as_of_db(tmp_path)
         conn = sqlite3.connect(db_path)
         _add_pending(conn, 1, _day(-1), 100.0)
-        _add_pending(conn, 2, _day(0), 100.0)
-        _add_pending(conn, 3, _day(1), 100.0)
+        _add_pending(conn, 2, _day(0), 100.0, hour=1)
+        _add_pending(conn, 3, _day(0), 100.0)
+        _add_pending(conn, 4, _day(1), 100.0, hour=2)
         conn.commit()
         conn.close()
 
@@ -922,7 +931,29 @@ class TestNormalizeAsOf:
             as_of=datetime(2026, 3, 15, 5, 16, tzinfo=UTC)
         )
 
-        assert _unprocessed_ids(db_path) == [1, 3]
+        assert _unprocessed_ids(db_path) == [1, 4]
+
+    def test_the_window_opens_thirty_days_before_the_date(self, tmp_path):
+        """The clock sets where the window opens, and it is the date's own.
+
+        Day -30 holds 100 and 102 (mean 101, std 1), so 103 scores 2.0. Day
+        -31 holds 1000 twice. A clock one day early would let that day in, and
+        the same price would score about -1.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_history(conn, 1, _day(-31), 1000.0)
+        _add_history(conn, 2, _day(-31), 1000.0)
+        _add_history(conn, 3, _day(-30), 100.0)
+        _add_history(conn, 4, _day(-30), 102.0)
+        _add_pending(conn, 9, _day(0), 103.0)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        row = [r for r in _normalized_rows(db_path) if r[0] == 9][0]
+        assert row[1] == pytest.approx(2.0)
 
     def test_price_is_screened_against_the_trailing_rollups(self, tmp_path):
         """Later rollups exist and would make the price ordinary.
@@ -1043,3 +1074,59 @@ class TestScopedBatchRead:
             assert "obs_id >" in read, read
             assert "observed_at >=" in read, read
             assert "observed_at <" in read, read
+
+    def test_every_pending_read_of_an_as_of_run_is_held_to_the_date(
+        self, tmp_path, monkeypatch
+    ):
+        """The count, the item list and the batches: none reads another date's rows.
+
+        An item list read across every pending row returns the same items when
+        the dates share them, so only the statement can show it was scoped.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(3), 100.0)
+        _add_pending(conn, 2, _day(0), 100.0)
+        _add_pending(conn, 3, _day(0), 110.0)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        pending_reads = [
+            _squash(sql)
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT")
+            and "market_observations_raw" in sql
+            and "is_processed = 0" in sql
+        ]
+        assert len(pending_reads) >= 3, pending_reads
+        for read in pending_reads:
+            assert "observed_at >=" in read, read
+            assert "observed_at <" in read, read
+
+    def test_each_batch_seeks_past_the_one_before(self, tmp_path, monkeypatch):
+        """Seven rows in batches of three: the key moves 0, 4, 7.
+
+        A key left at 0 normalizes the same rows, since each batch leaves the
+        index as it is marked processed. What it costs is walking past every
+        other date's unprocessed rows again on each batch, so the test reads
+        the key and not the result.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(3), 100.0)
+        for obs_id in range(2, 9):
+            _add_pending(conn, obs_id, _day(0), 100.0 + obs_id)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path, batch_size=3).run(as_of=_AS_OF)
+
+        keys = [
+            int(re.search(r"obs_id > (\d+)", read).group(1))
+            for read in _batch_reads(statements)
+        ]
+        assert keys == [0, 4, 7]

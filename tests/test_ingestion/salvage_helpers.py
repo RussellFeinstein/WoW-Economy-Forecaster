@@ -94,18 +94,31 @@ def make_pair(root: Path) -> tuple[Path, Path]:
     return source, target
 
 
-def config_for(target: Path):
+def config_for(target: Path, *, normalize_batch_size: int | None = None):
     """An app config pointed at ``target``.
 
     The lock wait is zero. Nothing in these tests contends for the lock, and a
     run that wrongly takes one held by someone else then fails at once
-    instead of waiting out the 900 s default.
+    instead of waiting out the 900 s default. ``normalize_batch_size`` makes
+    normalize commit in batches that small, for the tests that need a run to
+    get part of a date through before it fails.
     """
-    from wow_forecaster.config import AppConfig, CloudSyncConfig, DatabaseConfig
+    from wow_forecaster.config import (
+        AppConfig,
+        CloudSyncConfig,
+        DatabaseConfig,
+        PipelineConfig,
+    )
 
+    pipeline = (
+        PipelineConfig()
+        if normalize_batch_size is None
+        else PipelineConfig(normalize_batch_size=normalize_batch_size)
+    )
     return AppConfig(
         database=DatabaseConfig(db_path=str(target)),
         cloud_sync=CloudSyncConfig(lock_wait_seconds=0.0),
+        pipeline=pipeline,
     )
 
 
