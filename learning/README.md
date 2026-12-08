@@ -87,7 +87,7 @@ banks/m06.toml           question banks
 labs/lab-01-*.md         lab briefs
 ```
 
-All twenty modules are authored (352 questions). The curriculum declares every
+All twenty modules are authored (353 questions). The curriculum declares every
 module, so if a future one is added before its bank lands it reports as "not
 authored yet" rather than being hidden. A bank with no declared module is an
 integrity failure, since nothing would ever serve it.

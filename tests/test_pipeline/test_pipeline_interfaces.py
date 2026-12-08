@@ -29,6 +29,100 @@ class TestPipelineStageABC:
             IncompleteStage(config=None)  # type: ignore
 
 
+class TestPersistRun:
+    """``_persist_run`` hands a run its id only once the row is committed.
+
+    A stage that writes its run row early reads the id to decide whether the
+    row is there (ingest, the drain, the salvage).  An id taken from the
+    insert, ahead of the commit, says nothing about the row.
+    """
+
+    @pytest.fixture
+    def stage(self, tmp_path):
+        import sqlite3
+
+        from wow_forecaster.config import AppConfig, DatabaseConfig
+        from wow_forecaster.db.schema import apply_schema
+
+        db_file = str(tmp_path / "runs.db")
+        conn = sqlite3.connect(db_file)
+        try:
+            apply_schema(conn)
+            conn.commit()
+        finally:
+            conn.close()
+        config = AppConfig(database=DatabaseConfig(db_path=db_file))
+        return NormalizeStage(config=config, db_path=db_file)
+
+    @staticmethod
+    def _run():
+        from uuid import uuid4
+
+        from wow_forecaster.models.meta import RunMetadata
+        from wow_forecaster.utils.time_utils import utcnow
+
+        return RunMetadata(
+            run_slug=str(uuid4()),
+            pipeline_stage="normalize",
+            config_snapshot={},
+            started_at=utcnow(),
+        )
+
+    @staticmethod
+    def _rows(stage) -> list[tuple]:
+        import sqlite3
+
+        conn = sqlite3.connect(stage.db_path)
+        try:
+            return conn.execute(
+                "SELECT run_id, status FROM run_metadata ORDER BY run_id;"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def test_a_run_row_whose_commit_fails_leaves_the_run_without_an_id(
+        self, stage, monkeypatch
+    ):
+        import sqlite3
+        from contextlib import contextmanager
+
+        from wow_forecaster.db import connection
+
+        real_connection = connection.get_connection
+
+        @contextmanager
+        def commit_fails(*args, **kwargs):
+            with real_connection(*args, **kwargs) as conn:
+                yield conn
+                raise sqlite3.OperationalError("disk I/O error")
+
+        monkeypatch.setattr(connection, "get_connection", commit_fails)
+        run = self._run()
+        stage._persist_run(run)
+
+        assert run.run_id is None
+        assert self._rows(stage) == []
+
+    def test_a_committed_run_row_gives_the_run_its_id(self, stage):
+        # Green before the fix as well.
+        run = self._run()
+        stage._persist_run(run)
+
+        assert self._rows(stage) == [(run.run_id, "started")]
+        assert run.run_id is not None
+
+    def test_a_second_write_updates_the_same_row(self, stage):
+        # Green before the fix as well.
+        run = self._run()
+        stage._persist_run(run)
+        first_id = run.run_id
+        run.status = "success"
+        stage._persist_run(run)
+
+        assert self._rows(stage) == [(first_id, "success")]
+        assert run.run_id == first_id
+
+
 class TestAllStubsHaveCorrectStageName:
     def test_ingest_stage_name(self):
         assert IngestStage.stage_name == "ingest"

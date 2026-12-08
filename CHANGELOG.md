@@ -7,6 +7,17 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.17.2] - 2026-12-08
+
+### Fixed
+- Every ledger row `sync-snapshots` writes now carries the id of the run that wrote it (issue #180). The run row was inserted only after the stage had returned, so each `ingestion_snapshots` row a drain wrote had an empty `run_id` and no drained object could be traced to its call. The run row is now written first, inside the lock, and updated at the end. Rows written before this fix keep an empty `run_id`.
+- A `sync-snapshots` call that cannot write its run row stops before it does anything else and exits 1 with `the sync run row could not be written at the start of the call`. The cause is on the log line that says `Failed to persist RunMetadata`; `database is locked` there means another process had the database, nothing was written, and the command can be run again. Without the check such a call would have written its ledger rows with no run again and printed nothing.
+- A run row whose commit failed no longer leaves its run holding an id. The id used to be taken from the insert, ahead of the commit, so a stage that writes its run row early (the hourly ingest, `sync-snapshots`, `salvage-observations`) went on as if the row were there, and the ledger rows it wrote next either failed or pointed at another run.
+
+### Changed
+- A `sync-snapshots` call that is killed now leaves a `sync_snapshots` run row reading `started`, with the ledger rows of the objects it committed pointing at it. It used to leave no run row. That row's count stays 0, because the count is written when a call finishes.
+- `docs/cloud-capture.md` no longer says the backup waits on the drain's write lock. The backup only reads the database, and a reader does not wait on a writer in WAL mode. The daily run's stages are the writers that do.
+
 ## [2.17.1] - 2026-12-07
 
 ### Fixed
