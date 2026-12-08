@@ -437,14 +437,16 @@ def _make_db(tmp_path: Path, item_ids: list[int]) -> str:
     return db_file
 
 
-def _make_config(tmp_path: Path, db_file: str, **cloud_overrides) -> AppConfig:
+def _make_config(
+    tmp_path: Path, db_file: str, *, normalize_batch_size: int = 100, **cloud_overrides
+) -> AppConfig:
     return AppConfig(
         database=DatabaseConfig(db_path=db_file),
         data=DataConfig(
             raw_dir=str(tmp_path / "raw"),
             processed_dir=str(tmp_path / "processed"),
         ),
-        pipeline=PipelineConfig(normalize_batch_size=100),
+        pipeline=PipelineConfig(normalize_batch_size=normalize_batch_size),
         cloud_sync=CloudSyncConfig(**cloud_overrides),
     )
 
@@ -803,19 +805,24 @@ class TestOwedRollups:
     @pytest.fixture
     def drain(self, tmp_path):
         db_file = _make_db(tmp_path, [190_001])
-        config = _make_config(tmp_path, db_file)
         stub = StubS3()
+        handle = SimpleNamespace(db=db_file, stub=stub)
 
-        def add(*moments, realm="us"):
+        def configure(**overrides):
+            handle.config = _make_config(tmp_path, db_file, **overrides)
+
+        def add(*moments, realm="us", item_id=190_001):
             for moment in moments:
                 stub.objects[_key(moment)] = _envelope_bytes(
-                    [_record(190_001, realm=realm)]
+                    [_record(item_id, realm=realm)]
                 )
 
         def run(**kwargs):
-            return _run_sync(config, stub, db_file, **kwargs)
+            return _run_sync(handle.config, stub, db_file, **kwargs)
 
-        return SimpleNamespace(db=db_file, config=config, stub=stub, add=add, run=run)
+        handle.configure, handle.add, handle.run = configure, add, run
+        configure()
+        return handle
 
     def _leave_behind(self, drain, *moments, **run_kwargs):
         """Ingest and normalize these captures while the rollup is refused."""
@@ -826,7 +833,7 @@ class TestOwedRollups:
         assert [name for name, _ in result.failures] == ["rollup"]
         return result
 
-    def _die_after_ingest(self, drain, monkeypatch, *moments):
+    def _die_after_ingest(self, drain, monkeypatch, *moments, **run_kwargs):
         """Run a call that is killed between its ingest and its normalize."""
         from wow_forecaster.pipeline.sync_stage import SyncSnapshotsStage
 
@@ -834,7 +841,7 @@ class TestOwedRollups:
         with monkeypatch.context() as patch:
             patch.setattr(SyncSnapshotsStage, "_normalize", _killed)
             with pytest.raises(RuntimeError, match="killed after ingest"):
-                drain.run()
+                drain.run(**run_kwargs)
         assert _sql(drain.db, _UNPROCESSED) == [(len(moments),)]
         assert _sql(drain.db, _NORMALIZED) == [(0,)]
 
@@ -939,12 +946,17 @@ class TestOwedRollups:
         assert _counts(drain.db, YESTERDAY) == (2, 101)
         assert result.ingested == 1
         assert result.failures == []
-        assert result.dates_not_rolled_up == [(YESTERDAY, "would shrink", 2, 101)]
+        assert result.dates_not_rolled_up == [("us", YESTERDAY, "would shrink", 2, 101)]
         assert result.dates_rolled_up == []
 
-    def test_a_date_that_would_shrink_is_not_reported_when_nothing_was_ingested_for_it(
-        self, drain
-    ):
+    def test_a_date_that_would_shrink_is_reported_on_every_call(self, drain):
+        # Reversed after a read of the built branch.  The first version said
+        # such a date is reported only when the call ingested for it, on the
+        # premise that the oldest retained date reads this way every day.  It
+        # does not: the pruner's cutoff is a calendar date and that date is
+        # kept whole, and the drain's range starts on it.  So a date in range
+        # that would shrink is never routine, and a call that died after its
+        # ingest must not be what hides it.
         self._make_yesterday_shrink(drain)
         drain.add(_at(3))
 
@@ -952,12 +964,43 @@ class TestOwedRollups:
 
         assert _counts(drain.db, YESTERDAY) == (1, 101)
         assert _counts(drain.db, TODAY) == (1, 1)
-        assert result.dates_not_rolled_up == []
+        assert result.dates_not_rolled_up == [("us", YESTERDAY, "would shrink", 1, 101)]
         assert result.dates_rolled_up == [TODAY]
+        assert result.failures == []
 
-    def test_a_call_that_ingests_on_another_realm_still_rolls_up_the_config_realm(
+    def test_a_date_with_rows_that_none_count_is_reported_when_the_call_put_them_there(
         self, drain
     ):
+        # The item is not in the registry, so the object is ingested and adds
+        # no row.  Empty dates in the range are ordinary and stay unreported;
+        # one this call touched is not.
+        drain.add(_at(3), item_id=999_999)
+
+        result = drain.run()
+
+        assert result.ingested == 1
+        assert result.observations_inserted == 0
+        assert result.dates_not_rolled_up == [("us", TODAY, "no source rows", 0, 0)]
+        assert result.dates_rolled_up == []
+
+    def test_a_level_date_the_call_touched_is_not_reported(self, drain):
+        drain.add(_at(3))
+        drain.run()
+        assert _counts(drain.db, TODAY) == (1, 1)
+        drain.add(_at(2), item_id=999_999)
+
+        result = drain.run()
+
+        assert result.ingested == 1
+        assert result.dates_not_rolled_up == []
+        assert result.dates_rolled_up == []
+
+    def test_a_realm_outside_the_config_is_ingested_and_not_rolled_up(self, drain):
+        # Reversed after the same read.  The first version rolled up any realm
+        # the call had ingested, so a realm string that is one character from
+        # valid would become a durable rollup row (the shape of #165), and a
+        # later call, which no longer knows that realm, would not.  The salvage
+        # writes rollups for the config realms only, for the same reason.
         assert list(drain.config.realms.defaults) == ["us"]
         self._leave_behind(drain, _at(27))
         drain.add(_at(3), realm="eu")
@@ -965,8 +1008,136 @@ class TestOwedRollups:
         result = drain.run()
 
         assert _counts(drain.db, YESTERDAY, realm="us") == (1, 1)
-        assert _counts(drain.db, TODAY, realm="eu") == (1, 1)
+        assert _counts(drain.db, TODAY, realm="eu") == (1, 0)
+        assert result.other_realms == ["eu"]
+        assert result.dates_rolled_up == [YESTERDAY]
         assert result.failures == []
+
+    def test_a_call_that_ingests_also_finishes_an_older_owed_date(self, drain):
+        self._leave_behind(drain, _at(27))
+        drain.add(_at(3))
+
+        result = drain.run()
+
+        assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 1))
+        assert result.ingested == 1
+        assert result.dates_rolled_up == [YESTERDAY, TODAY]
+
+    def test_a_date_that_gains_rows_is_rolled_up_again(self, drain):
+        drain.add(_at(27))
+        drain.run()
+        assert _counts(drain.db, YESTERDAY) == (1, 1)
+        drain.add(_at(26))
+
+        result = drain.run()
+
+        assert _counts(drain.db, YESTERDAY) == (2, 2)
+        assert result.dates_rolled_up == [YESTERDAY]
+
+    def test_a_rollup_that_fails_part_way_still_reports_the_dates_it_wrote(self, drain):
+        self._leave_behind(drain, _at(27), _at(3))
+        _sql(
+            drain.db,
+            "CREATE TRIGGER refuse_today BEFORE INSERT ON daily_rollup_item "
+            f"WHEN NEW.obs_date = '{TODAY}' "
+            "BEGIN SELECT RAISE(ABORT, 'rollup refused by the test'); END;",
+        )
+
+        result = drain.run()
+
+        assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 0))
+        assert result.dates_rolled_up == [YESTERDAY]
+        assert [name for name, _ in result.failures] == ["rollup"]
+
+    # ── Rows an earlier call left go first ────────────────────────────────────
+
+    def test_rows_that_cannot_be_normalized_stop_the_call_before_it_ingests(
+        self, drain, monkeypatch
+    ):
+        self._die_after_ingest(drain, monkeypatch, _at(27))
+        drain.add(_at(3))
+        downloads = list(drain.stub.get_keys)
+        _sql(drain.db, _REFUSE_NORMALIZE)
+
+        stuck = drain.run()
+
+        # A rerun that ingested first would add a chunk of raw rows each time
+        # the same row failed, with nothing ever rolled up.
+        assert drain.stub.get_keys == downloads
+        assert _sql(drain.db, _UNPROCESSED) == [(1,)]
+        assert stuck.ingested == 0
+        assert stuck.ingest_skipped is True
+        assert [name for name, _ in stuck.failures] == ["normalize"]
+        assert (stuck.rows_waiting, stuck.rows_waiting_dates) == (1, [YESTERDAY])
+
+        _sql(drain.db, "DROP TRIGGER refuse_normalize;")
+        finished = drain.run()
+
+        assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 1))
+        assert finished.ingest_skipped is False
+        assert finished.ingested == 1
+        assert finished.normalized_rows == 2
+        assert finished.dates_rolled_up == [YESTERDAY, TODAY]
+
+    def test_a_normalize_that_fails_after_a_batch_reports_the_rows_it_did_take(self, drain):
+        drain.configure(normalize_batch_size=1)
+        drain.add(_at(3), _at(2))
+        _sql(
+            drain.db,
+            "CREATE TRIGGER refuse_second BEFORE INSERT ON market_observations_normalized "
+            "WHEN NEW.obs_id = 2 "
+            "BEGIN SELECT RAISE(ABORT, 'normalize refused by the test'); END;",
+        )
+
+        failed = drain.run()
+
+        assert _sql(drain.db, _NORMALIZED) == [(1,)]
+        assert failed.normalized_rows == 1
+        assert (failed.rows_waiting, failed.rows_waiting_dates) == (1, [TODAY])
+        assert [name for name, _ in failed.failures] == ["normalize"]
+        assert _counts(drain.db, TODAY) == (1, 0)
+
+        _sql(drain.db, "DROP TRIGGER refuse_second;")
+        finished = drain.run()
+
+        assert _counts(drain.db, TODAY) == (2, 2)
+        assert finished.normalized_rows == 1
+        assert finished.dates_rolled_up == [TODAY]
+
+    def test_rows_left_on_a_date_older_than_since_are_rolled_up_too(self, drain, monkeypatch):
+        # A call normalizes every row that is waiting, whatever its date.  It
+        # has to roll those dates up as well, or it leaves them with rows and
+        # no rollup and says nothing.
+        older = _at(99)
+        assert older.date().isoformat() == "2026-07-19"
+        self._die_after_ingest(drain, monkeypatch, older, since=NOW - timedelta(days=5))
+
+        result = drain.run()
+
+        assert _counts(drain.db, "2026-07-19") == (1, 1)
+        assert result.normalized_rows == 1
+        assert result.dates_rolled_up == ["2026-07-19"]
+
+    def test_rows_waiting_are_finished_even_when_since_is_after_today(
+        self, drain, monkeypatch
+    ):
+        self._die_after_ingest(drain, monkeypatch, _at(27), _at(3))
+
+        result = drain.run(since=NOW + timedelta(days=1))
+
+        assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 1))
+        assert result.failures == []
+        assert result.dates_rolled_up == [YESTERDAY, TODAY]
+
+    def test_an_explicit_since_reaches_back_past_the_default(self, drain):
+        older = _at(99)
+        self._leave_behind(drain, older, since=NOW - timedelta(days=5))
+        assert _counts(drain.db, "2026-07-19") == (1, 0)
+
+        result = drain.run(since=NOW - timedelta(days=5))
+
+        assert _counts(drain.db, "2026-07-19") == (1, 1)
+        assert result.dates_rolled_up == ["2026-07-19"]
 
     # ── The range ─────────────────────────────────────────────────────────────
 
@@ -999,10 +1170,20 @@ class TestOwedRollups:
         assert result.failures == []
         assert _counts(drain.db, TODAY) == (1, 0)
 
-    def test_the_rollup_runs_under_the_lock_one_date_to_a_transaction(
-        self, drain, monkeypatch
-    ):
+    def test_only_a_date_that_is_behind_takes_the_write_lock(self, drain, monkeypatch):
+        # Changed after a read of the built branch.  The first version handed
+        # the whole range to backfill_rollups with one date to a transaction.
+        # That function counts every date under BEGIN IMMEDIATE, behind or
+        # not, and its transactions follow one another with no gap another
+        # writer can use, so the write lock was in effect held for the range.
+        # Now the range is read with no lock and backfill_rollups is called
+        # for a behind date alone, where it reads the gap again and writes.
         from wow_forecaster.db import rollup
+
+        drain.add(_at(27))
+        drain.run()
+        self._leave_behind(drain, _at(3))
+        assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 0))
 
         real = rollup.backfill_rollups
         lock = Path(drain.db).parent / ".hourly.lock"
@@ -1015,20 +1196,17 @@ class TestOwedRollups:
 
         monkeypatch.setattr(rollup, "backfill_rollups", spy)
 
-        result = drain.run()  # an empty bucket, so nothing is selected
+        result = drain.run()  # nothing new in the bucket, so nothing is selected
 
-        assert len(calls) == 1
+        assert [str(arguments["start"]) for _, arguments in calls] == [TODAY]
         held, arguments = calls[0]
         assert held is True
+        assert str(arguments["end"]) == TODAY
         assert arguments["only_behind"] is True
-        # The function counts each date under the write lock.  Seven dates to
-        # a transaction, its default, would hold that lock across all seven.
-        assert arguments["batch_days"] == 1
-        assert (arguments["realm_slug"], arguments["start"], arguments["end"]) == (
-            "us", (NOW - timedelta(days=3)).date(), NOW.date(),
-        )
+        assert arguments["realm_slug"] == "us"
         assert not lock.exists()
         assert result.selected == 0
+        assert result.dates_rolled_up == [TODAY]
 
     # ── What the result says ──────────────────────────────────────────────────
 
@@ -1047,15 +1225,21 @@ class TestOwedRollups:
     def test_a_dry_run_writes_no_rollup_and_lists_what_a_real_run_would_roll_up(
         self, drain
     ):
+        level_date = _at(51)
+        assert level_date.date().isoformat() == "2026-07-21"
+        drain.add(level_date)
+        drain.run()
         self._leave_behind(drain, _at(27))
         drain.add(_at(3))
         downloads = list(drain.stub.get_keys)
+        rollup_rows = _sql(drain.db, "SELECT COUNT(*) FROM daily_rollup_item;")
 
         result = drain.run(dry_run=True)
 
-        assert _sql(drain.db, "SELECT COUNT(*) FROM daily_rollup_item;") == [(0,)]
+        assert _sql(drain.db, "SELECT COUNT(*) FROM daily_rollup_item;") == rollup_rows
         assert drain.stub.get_keys == downloads
         assert result.selected == 1
+        # The level date is in range and holds rows.  It is not owed anything.
         assert result.dates_would_roll_up == [YESTERDAY, TODAY]
         assert result.dates_rolled_up == []
         assert result.rows_waiting == 0
@@ -1068,5 +1252,42 @@ class TestOwedRollups:
         assert _sql(drain.db, _UNPROCESSED) == [(2,)]
         assert _sql(drain.db, _NORMALIZED) == [(0,)]
         assert result.selected == 0
-        assert result.rows_waiting == 2
-        assert result.rows_waiting_span == (YESTERDAY, TODAY)
+        assert (result.rows_waiting, result.rows_waiting_dates) == (2, [YESTERDAY, TODAY])
+        # Nothing is behind yet, since nothing is normalized.  The dates are
+        # owed all the same, and a real run rolls them up.
+        assert result.dates_would_roll_up == [YESTERDAY, TODAY]
+
+    def test_a_dry_run_lists_rows_waiting_beside_objects_it_selected(
+        self, drain, monkeypatch
+    ):
+        self._die_after_ingest(drain, monkeypatch, _at(27))
+        drain.add(_at(3))
+
+        result = drain.run(dry_run=True)
+
+        assert result.selected == 1
+        assert (result.rows_waiting, result.rows_waiting_dates) == (1, [YESTERDAY])
+        assert result.dates_would_roll_up == [YESTERDAY, TODAY]
+
+    def test_a_dry_run_names_a_date_that_would_shrink(self, drain):
+        self._make_yesterday_shrink(drain)
+
+        result = drain.run(dry_run=True)
+
+        assert result.dates_not_rolled_up == [("us", YESTERDAY, "would shrink", 1, 101)]
+        assert result.dates_would_roll_up == []
+        assert _counts(drain.db, YESTERDAY) == (1, 101)
+
+    def test_a_dry_run_does_not_wait_for_the_lock(self, drain):
+        # A wait of zero makes a call that wants the lock fail at once.
+        drain.configure(lock_wait_seconds=0.0)
+        drain.add(_at(3))
+        lock = Path(drain.db).parent / ".hourly.lock"
+        lock.write_text("run-hourly held by the test\n", encoding="utf-8")
+
+        result = drain.run(dry_run=True)
+
+        assert result.selected == 1
+        assert lock.read_text(encoding="utf-8") == "run-hourly held by the test\n"
+        with pytest.raises(TimeoutError):
+            drain.run()

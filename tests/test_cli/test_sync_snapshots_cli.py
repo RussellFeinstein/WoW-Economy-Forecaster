@@ -144,7 +144,7 @@ class TestOutput:
                 normalized_rows=10,
                 dates_touched=["2026-07-22", "2026-07-23"],
                 dates_rolled_up=["2026-07-23"],
-                dates_not_rolled_up=[("2026-07-22", "would shrink", 5, 105)],
+                dates_not_rolled_up=[("us", "2026-07-22", "would shrink", 5, 105)],
             ),
         )
         result = runner.invoke(app, ["sync-snapshots"])
@@ -152,27 +152,78 @@ class TestOutput:
         assert "  Dates rolled up  : 2026-07-23" in lines
         assert "  Dates ingested   : 2026-07-22, 2026-07-23" in lines
         assert (
-            "  Not rolled up    : 2026-07-22 would shrink "
-            "(5 normalized against 105 rolled up)"
+            "  Not rolled up    : 2026-07-22 (us) would shrink, "
+            "5 normalized against 105 rolled up"
         ) in lines
         # A date left alone is reported, not failed.
         assert result.exit_code == 0
         assert "[OK] sync-snapshots complete." in lines
 
-    def test_a_failed_normalize_does_not_print_its_dates_as_rolled_up(self, monkeypatch):
+    def test_ingested_dates_with_nothing_rolled_up_print_no_rolled_up_line(
+        self, monkeypatch
+    ):
+        _patch_sync(
+            monkeypatch,
+            SyncResult(ingested=1, observations_inserted=5, dates_touched=["2026-07-23"]),
+        )
+        result = runner.invoke(app, ["sync-snapshots"])
+        assert "Dates rolled up" not in result.output
+        assert "  Dates ingested   : 2026-07-23" in result.output.splitlines()
+        assert result.exit_code == 0
+
+    def test_a_failed_normalize_prints_what_is_waiting_and_no_rolled_up_dates(
+        self, monkeypatch
+    ):
         _patch_sync(
             monkeypatch,
             SyncResult(
                 ingested=1,
                 observations_inserted=5,
+                normalized_rows=2,
                 dates_touched=["2026-07-23"],
                 failures=[("normalize", "boom")],
+                rows_waiting=1234,
+                rows_waiting_dates=["2026-07-22", "2026-07-23"],
             ),
         )
         result = runner.invoke(app, ["sync-snapshots"])
+        lines = result.output.splitlines()
         assert "Dates rolled up" not in result.output
-        assert "  Dates ingested   : 2026-07-23" in result.output.splitlines()
+        assert "  Dates ingested   : 2026-07-23" in lines
+        assert (
+            "  Not normalized   : 1,234 raw rows waiting, 2026-07-22 to 2026-07-23"
+        ) in lines
         assert result.exit_code == 1
+
+    def test_a_call_held_back_by_waiting_rows_says_it_ingested_nothing(self, monkeypatch):
+        _patch_sync(
+            monkeypatch,
+            SyncResult(
+                selected=24,
+                ingest_skipped=True,
+                failures=[("normalize", "boom")],
+                rows_waiting=7,
+                rows_waiting_dates=["2026-07-22"],
+            ),
+        )
+        result = runner.invoke(app, ["sync-snapshots"])
+        lines = result.output.splitlines()
+        assert (
+            "  Ingest           : skipped, rows an earlier call left could not be normalized"
+        ) in lines
+        assert "  Not normalized   : 7 raw rows waiting, 2026-07-22 to 2026-07-22" in lines
+        assert result.exit_code == 1
+
+    def test_a_realm_outside_the_config_is_named(self, monkeypatch):
+        _patch_sync(
+            monkeypatch,
+            SyncResult(ingested=1, observations_inserted=5, other_realms=["eu"]),
+        )
+        result = runner.invoke(app, ["sync-snapshots"])
+        assert (
+            "  Other realms     : eu (ingested, not rolled up: not in the config)"
+        ) in result.output.splitlines()
+        assert result.exit_code == 0
 
     def test_dry_run_lists_what_a_real_run_would_roll_up_and_normalize(self, monkeypatch):
         _patch_sync(
@@ -182,22 +233,28 @@ class TestOutput:
                 selected=1,
                 dry_run=True,
                 dates_would_roll_up=["2026-07-22", "2026-07-23"],
+                dates_not_rolled_up=[("us", "2026-07-21", "would shrink", 5, 105)],
                 rows_waiting=1234,
-                rows_waiting_span=("2026-07-22", "2026-07-23"),
+                rows_waiting_dates=["2026-07-22", "2026-07-23"],
             ),
         )
         result = runner.invoke(app, ["sync-snapshots", "--dry-run"])
         lines = result.output.splitlines()
         assert "  Would roll up    : 2026-07-22, 2026-07-23" in lines
         assert (
+            "  Not rolled up    : 2026-07-21 (us) would shrink, "
+            "5 normalized against 105 rolled up"
+        ) in lines
+        assert (
             "  Not normalized   : 1,234 raw rows waiting, 2026-07-22 to 2026-07-23"
         ) in lines
         assert result.exit_code == 0
 
-    def test_dry_run_with_nothing_owed_prints_neither_line(self, monkeypatch):
+    def test_dry_run_with_nothing_owed_prints_none_of_the_lines(self, monkeypatch):
         _patch_sync(monkeypatch, SyncResult(listed=3, selected=0, dry_run=True))
         result = runner.invoke(app, ["sync-snapshots", "--dry-run"])
         assert "Would roll up" not in result.output
+        assert "Not rolled up" not in result.output
         assert "Not normalized" not in result.output
         assert result.exit_code == 0
 
