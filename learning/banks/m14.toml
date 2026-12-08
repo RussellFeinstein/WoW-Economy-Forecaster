@@ -805,3 +805,61 @@ reminder rather than a hazard.
 source = "docs/cloud-capture.md"
 anchor = "The PAT is the first credential that grants control"
 see_also = ["cloud-trigger/README.md", "docs/db-backup.md"]
+
+[[question]]
+id = "m14-q19"
+kind = "recall"
+prompt = """
+A `sync-snapshots` call ingests a day of objects and then fails in normalize.
+You run the command again and it finds nothing to select. Through v2.17.0 that
+second call returned at once. Why was that early return a defect and not a
+saving, and what does a call do now when it selects nothing?
+"""
+rubric = [
+  "The ledger row is committed with the object's rows, so an object counts as ingested before normalize or the rollup has run",
+  "After a failure past that point every later call selects nothing, so a return above normalize and the rollup means no call ever finishes the work",
+  "Every call now normalizes whatever is unprocessed and rolls up each date from `--since` to today that is behind, whether or not it ingested",
+  "The rollup goes through the gap check: behind dates are written, and level, would-shrink and no-source-rows dates are left alone",
+  "A call whose normalize fails writes no rollup, and the next call does both",
+]
+answer = """
+Because "nothing to select" and "nothing to do" are different facts, and the
+code treated the first as the second.
+
+Selection is decided by the ledger. `_ingest_objects` writes an object's
+`ingestion_snapshots` row and its raw rows in one transaction, which is right:
+it is what stops a re-run from ingesting the object twice. But it means the
+ledger records that the rows are in, and nothing more. Normalize and the rollup
+run later in the same call, and either can fail, or the machine can go down
+between them, which on this box is the ordinary failure.
+
+When that happened, the next call listed the bucket, found every object already
+on the ledger, selected nothing, and hit `if not selected: return 0`. That line
+sat above `_normalize()` and `_rollup()`. So did a second one, for a call whose
+selected objects all failed. The raw rows of the failed call stayed unprocessed
+until some hourly run normalized them, and the hourly run rolls up only
+yesterday and today, so an older date was left without a rollup for good.
+Nothing reported it. The drain could not repair its own failure, and the
+recovery in #175 drains a month of hours in day-sized calls.
+
+Now every call runs the same three steps under the lock: ingest what was
+selected, normalize whatever is unprocessed, and roll up every date from
+`--since` to today that is behind. The rollup goes through
+`backfill_rollups(only_behind=True)` from #177, so it writes a date only when
+the normalized rows outnumber what the rollup holds, and leaves alone a date
+that is level, would shrink, or has no normalized rows. Running the command
+again is the repair.
+
+Two things it deliberately does not do. A call whose normalize fails writes no
+rollup, because the cause is unknown inside the call and the next write belongs
+after someone has looked. And a date that would shrink is reported only when
+the call ingested for it, because the oldest retained date reads that way every
+day while the pruner works through it.
+
+The general shape: a marker written at the start of a multi-step job says the
+first step is done. Code that uses it to decide whether the whole job is done
+will skip the rest forever after one failure.
+"""
+source = "wow_forecaster/pipeline/sync_stage.py"
+anchor = "an object ingested as soon as its rows are in, so a call that"
+see_also = ["docs/cloud-capture.md", "wow_forecaster/db/rollup.py"]

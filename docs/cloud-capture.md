@@ -126,7 +126,7 @@ Steps for the repo owner; none of them belong in git:
 
 Capture is only half the loop. The desktop drains what the cloud stored with `wowfc sync-snapshots`, implemented as [wow_forecaster/ingestion/cloud_sync.py](../wow_forecaster/ingestion/cloud_sync.py) (listing, download, selection) and [wow_forecaster/pipeline/sync_stage.py](../wow_forecaster/pipeline/sync_stage.py) (the database work). The split is deliberate: selection is a pure function over key names, so the ordering and deduplication rules are testable without S3 or SQLite.
 
-Each object is downloaded, gunzipped, and written to disk **verbatim** at the path `build_snapshot_path()` would have produced, so the original `_meta` block survives and provenance records that the snapshot came from the cloud fetcher. Records then go through the same `parse_blizzard_records()` the live path uses (extracted to module level from `IngestStage` for exactly this reason), followed by normalization and a rollup upsert for every UTC date touched.
+Each object is downloaded, gunzipped, and written to disk **verbatim** at the path `build_snapshot_path()` would have produced, so the original `_meta` block survives and provenance records that the snapshot came from the cloud fetcher. Records then go through the same `parse_blizzard_records()` the live path uses (extracted to module level from `IngestStage` for exactly this reason), followed by normalization and the rollup of every date owed one (see "Dates owed a rollup" below).
 
 ### Local activation checklist (manual, one time)
 
@@ -155,7 +155,7 @@ Applied in order:
 
 1. **Unparseable keys are ignored.** Foreign objects in the bucket are not our business.
 2. **Captures older than the retention window are dropped.** `SnapshotPruner` deletes rows by `observed_at` on the next hourly run, so ingesting them would write rows destined for immediate deletion (ToS 2.r).
-3. **Objects already ingested are dropped**, matched on the derived local snapshot path. This is what makes re-running a no-op.
+3. **Objects already ingested are dropped**, matched on the derived local snapshot path. This is what keeps a re-run from ingesting an object twice.
 4. **UTC hours that already hold observations are dropped.** This is the load-bearing one. `fetched_at` is client-side wall clock, not the AH snapshot's own modification time, so the desktop's `:16` run and the Worker's `:16` dispatch produce two records of the *same* underlying snapshot with timestamps seconds apart, and nothing else would dedupe them.
 5. **One object per UTC hour survives, the earliest.** The bucket holds two or three captures an hour; ingesting all of them would silently multiply the sample density of catch-up hours relative to every hour the desktop captured itself.
 6. **Oldest first**, so rolling normalization stats and daily rollups build forward chronologically.
@@ -172,6 +172,27 @@ The write phase holds `data/db/.hourly.lock`, the same lock `run_hourly.bat` tak
 ### Partial failure
 
 A corrupt, truncated, or malformed object is logged, recorded as a failure, and skipped. It is never written to `ingestion_snapshots`, so the next run retries it. One bad object does not abandon the rest of the backlog, and the command exits nonzero when any object failed.
+
+### Dates owed a rollup (issue #179)
+
+The ledger marks an object ingested as soon as its rows are in. Through v2.17.0 a call that found nothing to select returned at once, and so did a call whose selected objects all failed, both before normalize and the rollup. A call that had ingested and then failed in normalize or in the rollup, or died between them, was therefore never finished: every later call selected nothing and returned. On a machine that crashes mid-run that is the ordinary failure, not a rare one.
+
+Every call now runs the same three steps under the lock, whether or not it ingested anything:
+
+1. **Ingest** whatever was selected.
+2. **Normalize** every unprocessed raw row, including rows an earlier call left.
+3. **Roll up** every date from `--since` to today that is behind, for the config realms and any realm the call ingested. This goes through `backfill_rollups(only_behind=True)`, which reads a date's gap and writes under one `BEGIN IMMEDIATE` (issue #177). A date that is level, would shrink, or has no normalized rows is left alone.
+
+Four choices in that, and the reason for each:
+
+- **A call whose normalize fails writes no rollup.** The cause is not known inside the call, and the duplicate key of 2026-10-12 was an upsert into a rollup table whose index was already damaged. The next call normalizes what is left and then rolls up.
+- **One date to a transaction.** `backfill_rollups` counts a date's normalized rows under the write lock, and its default batch is seven dates. The daily forecast and the backup do not take the hourly lock and give up on a busy database after 30 seconds, so the drain passes `batch_days=1`.
+- **A date left unwritten is reported only when this call ingested for it**, as `Not rolled up` with its state and both counts, at exit 0. The oldest retained date reads `would shrink` every day while the pruner works through it, and printing that on every call would teach the operator to ignore the line.
+- **`Dates ingested` and `Dates rolled up` are separate lines.** The summary used to print the ingested dates under `Dates rolled up`, including after a failed normalize.
+
+Limits. Dates older than `--since` are not looked at: the default looks back `max_backfill_days` (3), and `backfill-rollups --dry-run` shows the whole retained range. A partly pruned date that gains more rows than the prune removed reads behind and is rebuilt from the rows that survive, which is the count rule of #177 and can only be the oldest retained date.
+
+`--dry-run` reports what a real run would act on: `Would roll up` lists the dates of the objects it selected plus the dates behind now, and `Not normalized` gives the count and date span of raw rows waiting. The second line is what shows a call that died between ingest and normalize, since its objects are on the ledger and select nothing.
 
 ## Out of scope, noted for later
 

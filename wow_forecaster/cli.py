@@ -4092,7 +4092,7 @@ def sync_snapshots_cmd(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Report what would be ingested and touch nothing.",
+        help="Report what would be ingested and rolled up, and touch nothing.",
     ),
     limit: int | None = typer.Option(
         None,
@@ -4115,7 +4115,10 @@ def sync_snapshots_cmd(
 
     \b
     Idempotent: objects already ingested, and UTC hours this machine already
-    captured for itself, are skipped. Re-running immediately is a no-op.
+    captured for itself, are skipped, so re-running ingests nothing twice.
+    Every call still normalizes any rows an earlier call left and rolls up
+    each date from --since to today that is behind, so a call that failed or
+    died part way is finished by the next one.
     Reads SNAPSHOT_S3_* from .env. See docs/cloud-capture.md.
 
     \b
@@ -4150,6 +4153,14 @@ def sync_snapshots_cmd(
     typer.echo(f"  Selected         : {result.selected}")
     typer.echo(f"  Skipped          : {result.skips.total()} ({result.skips.summary()})")
     if result.dry_run:
+        if result.dates_would_roll_up:
+            typer.echo(f"  Would roll up    : {', '.join(result.dates_would_roll_up)}")
+        if result.rows_waiting and result.rows_waiting_span:
+            oldest, newest = result.rows_waiting_span
+            typer.echo(
+                f"  Not normalized   : {result.rows_waiting:,} raw rows waiting, "
+                f"{oldest} to {newest}"
+            )
         typer.echo("")
         typer.echo("[OK] sync-snapshots dry run complete (nothing was written).")
         return
@@ -4162,8 +4173,17 @@ def sync_snapshots_cmd(
             "(item not in registry; run bootstrap-items)"
         )
     typer.echo(f"  Normalized       : {result.normalized_rows:,} rows")
+    # Two lines on purpose (issue #179): a date is ingested as soon as its rows
+    # are in, and rolled up only if normalize and the rollup both got that far.
     if result.dates_touched:
-        typer.echo(f"  Dates rolled up  : {', '.join(result.dates_touched)}")
+        typer.echo(f"  Dates ingested   : {', '.join(result.dates_touched)}")
+    if result.dates_rolled_up:
+        typer.echo(f"  Dates rolled up  : {', '.join(result.dates_rolled_up)}")
+    for obs_date, state, normalized, rolled_up in result.dates_not_rolled_up:
+        typer.echo(
+            f"  Not rolled up    : {obs_date} {state} "
+            f"({normalized:,} normalized against {rolled_up:,} rolled up)"
+        )
     if result.truncated:
         typer.echo(
             f"  Capped           : {result.skips.over_limit} more objects waiting; "

@@ -25,6 +25,16 @@ Design notes:
   run retries it.  One bad object does not abandon the rest of the backlog.
 - **Holds the hourly lock** for the write phase so a catch-up run and an
   overrunning hourly run never write concurrently.
+- **Every call normalizes and rolls up, not only one that ingested** (issue
+  #179).  The ledger marks an object ingested as soon as its rows are in, so a
+  call that fails or dies after that leaves rows and dates no later call
+  selects anything for.  Each call therefore normalizes whatever is
+  unprocessed, then rolls up every date from ``since`` to today that is
+  behind, through ``backfill_rollups(only_behind=True)``.  A date that is
+  level, would shrink or has no normalized rows is left alone.  A call whose
+  normalize fails writes no rollup: the next write belongs after someone has
+  looked at why.  Dates older than ``since`` are not looked at;
+  ``backfill-rollups --dry-run`` shows those.
 """
 
 from __future__ import annotations
@@ -141,6 +151,7 @@ class SyncSnapshotsStage(PipelineStage):
         if dry_run:
             selected = self._select(keys, since, now, retention_cutoff, max_objects)
             self._log_selection(selected, since)
+            self._preview(selected, since, now)
             return 0
 
         # The lock is taken before coverage is read, not after: an hourly run
@@ -150,17 +161,19 @@ class SyncSnapshotsStage(PipelineStage):
         with hourly_lock(lock_path, wait_seconds=cfg.lock_wait_seconds):
             selected = self._select(keys, since, now, retention_cutoff, max_objects)
             self._log_selection(selected, since)
-            if not selected:
-                return 0
 
-            known_item_ids = self._load_known_item_ids()
-            realms, dates = self._ingest_objects(selected, run, known_item_ids)
+            realms: set[str] = set()
+            dates: set[str] = set()
+            if selected:
+                known_item_ids = self._load_known_item_ids()
+                realms, dates = self._ingest_objects(selected, run, known_item_ids)
 
-            if result.ingested == 0:
-                return 0
-
+            # Not only for a call that ingested (issue #179).  The ledger marks
+            # an object ingested as soon as its rows are in, so a call that
+            # failed or died after that leaves rows and dates no later call
+            # would select anything for.  Every call finishes them here.
             if self._normalize():
-                self._rollup(realms, dates)
+                self._rollup(realms, dates, since, now)
 
         return result.observations_inserted
 
@@ -293,30 +306,118 @@ class SyncSnapshotsStage(PipelineStage):
             logger.info("Normalized %d observations", self.result.normalized_rows)
             return True
         except Exception as exc:
-            # Rollups read normalized rows, so there is nothing to roll up if
-            # this failed.  Recorded as a failure so the CLI exits nonzero.
+            # No rollup is written in a call whose normalize failed: the cause
+            # is not known here, and the next write belongs after someone has
+            # looked.  The next call normalizes what is left and rolls up.
+            # Recorded as a failure so the CLI exits nonzero.
             self.result.failures.append(("normalize", str(exc)))
             logger.error("NormalizeStage failed: %s", exc, exc_info=True)
             return False
 
-    def _rollup(self, realms: set[str], dates: set[str]) -> None:
-        """Upsert daily rollups for every (realm, UTC date) the drain touched."""
-        from wow_forecaster.db.connection import get_connection
-        from wow_forecaster.db.rollup import upsert_rollups_for_date
+    def _rollup(
+        self,
+        realms: set[str],
+        dates: set[str],
+        since: datetime,
+        now: datetime,
+    ) -> None:
+        """Roll up every date from ``since`` to today that is behind (issue #179).
 
-        targets = sorted(realms) or list(self.config.realms.defaults)
+        Not only the dates this call ingested: a date an earlier call left
+        without a rollup is owed one too, and this is the only step that pays
+        it.  ``backfill_rollups(only_behind=True)`` reads each date's gap and
+        writes under one ``BEGIN IMMEDIATE``, and leaves alone a date that is
+        level, would shrink, or has no normalized rows (issue #177).
+
+        One date to a transaction.  The function counts a date's normalized
+        rows under the write lock, and its default of seven dates would hold
+        that lock across all seven; the daily forecast and the backup do not
+        take the hourly lock and give up on a busy database after 30 seconds.
+
+        A date this call ingested for and did not write is reported unless it
+        is level.  One that would shrink without being ingested for is not:
+        the oldest retained date reads that way every day while the pruner
+        works through it.
+        """
+        from wow_forecaster.db.connection import get_connection
+        from wow_forecaster.db.rollup import RollupGapState, backfill_rollups
+
+        first, last = since.date(), now.date()
+        if first > last:
+            # A --since after today: nothing is in range, and the gap check
+            # refuses a start after its end.
+            return
+
+        result = self.result
+        written: set[str] = set()
         try:
             with self._connect(get_connection) as conn:
-                for realm in targets:
-                    for obs_date in sorted(dates):
-                        arch_n, item_n = upsert_rollups_for_date(conn, realm, obs_date)
-                        logger.info(
-                            "Rollup updated for realm=%s date=%s: arch=%d item=%d",
-                            realm, obs_date, arch_n, item_n,
-                        )
+                for realm in self._rollup_realms(realms):
+                    done = backfill_rollups(
+                        conn,
+                        realm,
+                        batch_days=1,
+                        start=first,
+                        end=last,
+                        only_behind=True,
+                    )
+                    written.update(gap.obs_date for gap in done.written)
+                    for gap in done.skipped:
+                        if gap.obs_date in dates and gap.state is not RollupGapState.LEVEL:
+                            result.dates_not_rolled_up.append(
+                                (
+                                    gap.obs_date,
+                                    gap.state.value,
+                                    gap.normalized_rows,
+                                    gap.rollup_rows,
+                                )
+                            )
+                    logger.info(
+                        "Rollups for realm=%s, %s to %s: %d date(s) written",
+                        realm, first, last, len(done.written),
+                    )
         except Exception as exc:
-            self.result.failures.append(("rollup", str(exc)))
+            result.failures.append(("rollup", str(exc)))
             logger.error("Rollup step failed: %s", exc, exc_info=True)
+        result.dates_rolled_up = sorted(written)
+
+    def _rollup_realms(self, ingested: set[str]) -> list[str]:
+        """The config realms, plus any realm this call ingested rows for."""
+        return sorted(set(self.config.realms.defaults) | ingested)
+
+    def _preview(self, selected, since: datetime, now: datetime) -> None:
+        """Fill the result with what a real run would roll up.  Reads only.
+
+        Three things a real run would act on: the dates of the objects it
+        selected, the dates in range that are behind now, and the raw rows
+        still waiting for normalize.  The last matters after a call that died
+        between ingest and normalize, whose objects are on the ledger and so
+        select nothing.  What normalize will flag is not knowable here, so the
+        list is of dates a real run would look at, not of counts.
+        """
+        from wow_forecaster.db.connection import get_connection
+        from wow_forecaster.db.repositories.market_repo import (
+            MarketObservationRepository,
+        )
+        from wow_forecaster.db.rollup import RollupGapState, rollup_gap
+
+        result = self.result
+        owed = {obj.captured_at.date().isoformat() for obj in selected}
+        first, last = since.date(), now.date()
+        with self._connect(get_connection) as conn:
+            count, oldest, newest = MarketObservationRepository(
+                conn
+            ).get_unprocessed_span()
+            if first <= last:
+                for realm in self._rollup_realms(set()):
+                    owed.update(
+                        gap.obs_date
+                        for gap in rollup_gap(conn, realm, first, last)
+                        if gap.state is RollupGapState.BEHIND
+                    )
+        result.rows_waiting = count
+        result.rows_waiting_span = (oldest, newest) if count else None
+        result.dates_would_roll_up = sorted(owed)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

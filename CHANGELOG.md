@@ -7,6 +7,16 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- `sync-snapshots` now finishes what an earlier call left (issue #179). A call that ingested and then failed in normalize or in the rollup, or died between them, used to leave its dates without a rollup for good, because every later call found nothing to select and returned before either step. Every call now normalizes whatever is unprocessed and rolls up each date from `--since` to today that is behind, whether or not it ingested anything. Running the command again is the repair.
+- The `sync-snapshots` summary printed the dates a call had ingested under `Dates rolled up`, including after a failed normalize. `Dates ingested` and `Dates rolled up` are now separate lines, and the second lists only what was written.
+- A call that ingests on one realm no longer stops looking at the configured realms' dates.
+
+### Changed
+- The drain's rollups go through the gap check of #177: a date is written when it is behind and left alone when it is level, would shrink, or has no normalized rows. A date the call ingested for and did not write is printed as `Not rolled up` with its state and both counts; the exit code is unchanged.
+- `sync-snapshots --dry-run` also prints `Would roll up` (the dates of the objects it selected plus the dates behind now) and `Not normalized` (raw rows waiting, with the dates they span).
+- A call whose normalize fails still writes no rollup, and the next call picks both up.
+
 ## [2.17.0] - 2026-12-07
 
 ### Added

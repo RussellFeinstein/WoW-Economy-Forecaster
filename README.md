@@ -334,7 +334,8 @@ wow-forecaster evaluate-live-forecast [--realm SLUG] [--window-days N]
 ### Cloud Catch-up
 
 Drains hourly snapshots the cloud capture stored while this machine was asleep or
-off. Idempotent, so re-running is a no-op. Setup and behavior:
+off. Idempotent: re-running ingests nothing twice, and each call finishes what an
+earlier call left unnormalized or not rolled up. Setup and behavior:
 [Cloud Catch-up Ingestion](#cloud-catch-up-ingestion-sync-snapshots).
 
 ```bash
@@ -672,22 +673,42 @@ hour missed while this machine slept is unrecoverable from the API; draining the
 bucket is the only way those hours reach the database.
 
 ```bash
-wowfc sync-snapshots --dry-run          # list what would be ingested, write nothing
+wowfc sync-snapshots --dry-run          # list what would be ingested and rolled up, write nothing
 wowfc sync-snapshots                    # drain, normalize, roll up
 wowfc sync-snapshots --since 2026-07-20 # widen the window after a longer outage
 ```
 
 Each object runs through the same ingest path a live fetch uses, so the snapshot
 lands on disk exactly where the local pipeline would have written it, with the
-same `_meta` envelope and the same item foreign-key guard. Normalization and daily
-rollups run afterwards for every UTC date touched.
+same `_meta` envelope and the same item foreign-key guard.
 
-The command is idempotent, so it is safe to run at any time and re-running is a
-no-op. Two rules make it so: an object already ingested is skipped by its snapshot
-path, and a UTC hour that already holds observations is skipped entirely. The
-second matters because the desktop's own hourly run and the cloud capture fetch
-the *same* underlying AH snapshot, so without it an overlapping hour would be
-counted twice.
+The command is idempotent, so it is safe to run at any time and re-running
+ingests nothing twice. Two rules make it so: an object already ingested is skipped
+by its snapshot path, and a UTC hour that already holds observations is skipped
+entirely. The second matters because the desktop's own hourly run and the cloud
+capture fetch the *same* underlying AH snapshot, so without it an overlapping hour
+would be counted twice.
+
+Every call normalizes and rolls up, whether or not it ingested anything. An object
+is marked ingested as soon as its rows are in, so a call that fails in normalize
+or in the rollup, or dies between them, leaves rows and dates that no later call
+would select anything for. Each call therefore normalizes whatever is still
+unprocessed and then rolls up every date from `--since` to today that is behind
+(see [Rollup Repair](#rollup-repair) for the rule). What that means in practice:
+
+- A call that failed part way is finished by running the command again.
+- A call whose normalize fails writes no rollup, and exits 1.
+- A date the call ingested for and did not roll up is printed as `Not rolled up`
+  with its state and both counts. The usual case is the oldest retained date,
+  which reads `would shrink` while the pruner works through it. This does not
+  change the exit code.
+- `Dates ingested` and `Dates rolled up` are separate lines, because the first
+  happens before normalize and the second only after it.
+- `--dry-run` prints `Would roll up` (the dates of the objects it selected plus
+  the dates behind now) and `Not normalized` (raw rows waiting, with the dates
+  they span).
+- Dates older than `--since` are not looked at; the default looks back 3 days.
+  `backfill-rollups --dry-run` shows the whole retained range.
 
 By default it looks back `cloud_sync.max_backfill_days` (3) and ingests at most
 `cloud_sync.max_objects_per_run` (96) objects, and it never reads past the

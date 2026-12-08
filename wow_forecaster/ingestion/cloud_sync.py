@@ -132,6 +132,15 @@ class SyncResult:
     skips:                 SkipCounts = field(default_factory=SkipCounts)
     dates_touched:         list[str] = field(default_factory=list)
     failures:              list[tuple[str, str]] = field(default_factory=list)
+    # Issue #179.  dates_touched is what the call ingested; these say what
+    # happened to the rollups.  A date in dates_not_rolled_up is one the call
+    # ingested for and left unwritten, as (date, state, normalized rows,
+    # rollup rows).  The last three are filled by a dry run only.
+    dates_rolled_up:       list[str] = field(default_factory=list)
+    dates_not_rolled_up:   list[tuple[str, str, int, int]] = field(default_factory=list)
+    dates_would_roll_up:   list[str] = field(default_factory=list)
+    rows_waiting:          int = 0
+    rows_waiting_span:     tuple[str, str] | None = None
 
 
 # ── Key and path mapping ──────────────────────────────────────────────────────

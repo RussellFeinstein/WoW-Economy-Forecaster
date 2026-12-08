@@ -13,6 +13,23 @@ from wow_forecaster.models.market import NormalizedMarketObservation, RawMarketO
 
 logger = logging.getLogger(__name__)
 
+# The rows normalize has not taken yet (issue #179).  Two statements, and both
+# have to stay inside the partial index idx_obs_raw_unprocessed, which holds
+# only those rows: processed rows are the whole table but for a call's worth,
+# so a read that scans the table, or walks the observed_at index looking for
+# the first unprocessed row, costs the table.  A test pins both plans.
+UNPROCESSED_COUNT_SQL = """
+SELECT COUNT(*)
+FROM market_observations_raw
+WHERE is_processed = 0
+"""
+
+UNPROCESSED_SPAN_SQL = """
+SELECT MIN(observed_at), MAX(observed_at)
+FROM market_observations_raw
+WHERE is_processed = 0
+"""
+
 
 class MarketObservationRepository(BaseRepository):
     """Read/write access to ``market_observations_raw`` and
@@ -149,6 +166,23 @@ class MarketObservationRepository(BaseRepository):
             (limit,),
         )
         return [_row_to_raw(r) for r in rows]
+
+    def get_unprocessed_span(self) -> tuple[int, str | None, str | None]:
+        """Count the raw rows normalize has not taken, and the dates they span.
+
+        What a ``sync-snapshots`` dry run reports as waiting.  A call that died
+        between its ingest and its normalize leaves rows here that no object
+        selection shows, since their objects are already on the ledger.
+
+        Returns:
+            ``(count, oldest UTC date, newest UTC date)``, the dates as
+            ``YYYY-MM-DD``.  ``(0, None, None)`` when nothing is waiting.
+        """
+        count = int(self.conn.execute(UNPROCESSED_COUNT_SQL).fetchone()[0])
+        if count == 0:
+            return 0, None, None
+        oldest, newest = self.conn.execute(UNPROCESSED_SPAN_SQL).fetchone()
+        return count, str(oldest)[:10], str(newest)[:10]
 
     def mark_processed(self, obs_ids: list[int]) -> int:
         """Mark raw observations as processed (``is_processed = 1``).
