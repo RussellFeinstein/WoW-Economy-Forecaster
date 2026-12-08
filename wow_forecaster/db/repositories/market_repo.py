@@ -17,17 +17,21 @@ logger = logging.getLogger(__name__)
 # have to stay inside the partial index idx_obs_raw_unprocessed, which holds
 # only those rows: processed rows are the whole table but for a call's worth,
 # so a read that scans the table, or walks the observed_at index looking for
-# the first unprocessed row, costs the table.  A test pins both plans.
+# unprocessed rows, costs the table.  A test pins both plans.  The count is
+# answered from the index alone; the dates statement visits each waiting row
+# for its observed_at, so it costs what is waiting.
 UNPROCESSED_COUNT_SQL = """
 SELECT COUNT(*)
 FROM market_observations_raw
 WHERE is_processed = 0
 """
 
-UNPROCESSED_SPAN_SQL = """
-SELECT MIN(observed_at), MAX(observed_at)
+UNPROCESSED_DATES_SQL = """
+SELECT substr(observed_at, 1, 10) AS obs_date, COUNT(*) AS waiting
 FROM market_observations_raw
 WHERE is_processed = 0
+GROUP BY obs_date
+ORDER BY obs_date
 """
 
 
@@ -167,22 +171,29 @@ class MarketObservationRepository(BaseRepository):
         )
         return [_row_to_raw(r) for r in rows]
 
-    def get_unprocessed_span(self) -> tuple[int, str | None, str | None]:
-        """Count the raw rows normalize has not taken, and the dates they span.
+    def count_unprocessed(self) -> int:
+        """Count the raw rows normalize has not taken."""
+        return int(self.conn.execute(UNPROCESSED_COUNT_SQL).fetchone()[0])
 
-        What a ``sync-snapshots`` dry run reports as waiting.  A call that died
+    def get_unprocessed_dates(self) -> list[tuple[str, int]]:
+        """Count the raw rows normalize has not taken, by the date they carry.
+
+        ``sync-snapshots`` reads this before it ingests.  A call that died
         between its ingest and its normalize leaves rows here that no object
-        selection shows, since their objects are already on the ledger.
+        selection shows, since their objects are already on the ledger, and
+        the dates say which rollups those rows are owed.
 
         Returns:
-            ``(count, oldest UTC date, newest UTC date)``, the dates as
-            ``YYYY-MM-DD``.  ``(0, None, None)`` when nothing is waiting.
+            ``(date text, rows)`` pairs, oldest first; empty when nothing is
+            waiting.  The date is the first ten characters of ``observed_at``
+            as stored.  A row whose date was damaged is still counted, under
+            whatever those characters are, and it is the caller's job not to
+            treat that key as a date.
         """
-        count = int(self.conn.execute(UNPROCESSED_COUNT_SQL).fetchone()[0])
-        if count == 0:
-            return 0, None, None
-        oldest, newest = self.conn.execute(UNPROCESSED_SPAN_SQL).fetchone()
-        return count, str(oldest)[:10], str(newest)[:10]
+        return [
+            (str(row[0]), int(row[1]))
+            for row in self.conn.execute(UNPROCESSED_DATES_SQL).fetchall()
+        ]
 
     def mark_processed(self, obs_ids: list[int]) -> int:
         """Mark raw observations as processed (``is_processed = 1``).

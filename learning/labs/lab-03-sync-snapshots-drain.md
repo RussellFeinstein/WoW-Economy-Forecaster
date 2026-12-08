@@ -158,7 +158,9 @@ is that it stays empty.
    `Skipped (hour_covered=..., duplicate_hour=...)`, `Ingested`, `Observations
    inserted`, `Normalized`, `Dates ingested`, `Dates rolled up`. Exit code must
    be 0 with no `[FAIL]` lines. A `Not rolled up` line names a date the call
-   ingested for and left alone; on the oldest retained date that is expected.
+   left alone because its rollup holds more than its normalized rows, or
+   because the rows it added do not count. Neither is expected on a clean
+   drain, so read it before going on.
 
 4. **Post-drain check.** Re-run the double-count query. It must still be empty.
 

@@ -177,22 +177,29 @@ A corrupt, truncated, or malformed object is logged, recorded as a failure, and 
 
 The ledger marks an object ingested as soon as its rows are in. Through v2.17.0 a call that found nothing to select returned at once, and so did a call whose selected objects all failed, both before normalize and the rollup. A call that had ingested and then failed in normalize or in the rollup, or died between them, was therefore never finished: every later call selected nothing and returned. On a machine that crashes mid-run that is the ordinary failure, not a rare one.
 
-Every call now runs the same three steps under the lock, whether or not it ingested anything:
+Every call now runs the same steps under the lock, whether or not it ingests anything:
 
-1. **Ingest** whatever was selected.
-2. **Normalize** every unprocessed raw row, including rows an earlier call left.
-3. **Roll up** every date from `--since` to today that is behind, for the config realms and any realm the call ingested. This goes through `backfill_rollups(only_behind=True)`, which reads a date's gap and writes under one `BEGIN IMMEDIATE` (issue #177). A date that is level, would shrink, or has no normalized rows is left alone.
+1. **Normalize the rows already waiting**, the ones an earlier call left.
+2. **Ingest** whatever was selected, and **normalize** that.
+3. **Roll up** every date that is behind, among the dates from `--since` to today and the dates the call put rows on. The write is `backfill_rollups(only_behind=True)`, called for one behind date at a time, which reads the date's gap again and writes under one `BEGIN IMMEDIATE` (issue #177). A date that is level, would shrink, or has no normalized rows is left alone.
 
-Four choices in that, and the reason for each:
+The choices in that, and the reason for each:
 
-- **A call whose normalize fails writes no rollup.** The cause is not known inside the call, and the duplicate key of 2026-10-12 was an upsert into a rollup table whose index was already damaged. The next call normalizes what is left and then rolls up.
-- **One date to a transaction.** `backfill_rollups` counts a date's normalized rows under the write lock, and its default batch is seven dates. The daily forecast and the backup do not take the hourly lock and give up on a busy database after 30 seconds, so the drain passes `batch_days=1`.
-- **A date left unwritten is reported only when this call ingested for it**, as `Not rolled up` with its state and both counts, at exit 0. The oldest retained date reads `would shrink` every day while the pruner works through it, and printing that on every call would teach the operator to ignore the line.
+- **Rows already waiting go before the ingest.** If they cannot be normalized, the call ingests nothing. A call that ingested first would add another chunk of raw rows on every rerun of the same failure, a day of hours at a time in a recovery, and never reach a rollup.
+- **A normalize that fails stops the call's writes.** No rollup is written after it. The cause is not known inside the call, and the duplicate key of 2026-10-12 was an upsert into a rollup table whose index was already damaged. The summary prints `Not normalized` with the rows waiting and their dates, and the count of rows normalized is what was taken, also by a run that failed after committing batches.
+- **The dates a call put rows on are rolled up even when they are older than `--since`.** Normalize takes every waiting row whatever its date, so without this a call would normalize rows on a date and leave it with no rollup and no word about it.
+- **The range is read with no lock, and only a behind date takes the write lock.** `backfill_rollups` counts each date under `BEGIN IMMEDIATE`, behind or not, and its transactions follow one another with no gap another writer can use, so handing it the whole range holds the write lock for the range in effect. The daily forecast and the backup do not take the hourly lock and give up on a busy database after 30 seconds. One date at a time also means a rollup that fails part way still reports the dates it wrote.
+- **Rollups are written for the config realms only.** A realm string read out of an object is not a reason to create a durable rollup row for it, which is the rule the salvage follows. Rows on another realm are ingested and normalized, and the realm is printed as `Other realms`.
+- **A date that would shrink is printed on every call**, as `Not rolled up` with both counts, at exit 0. Nothing in the drain's range is ever part pruned: the pruner's cutoff is a calendar date, that date is kept whole, and the range starts on it. So a rollup above its normalized rows is never routine here; it means a damaged count or lost rows. A date with no rows that count is printed only when the call put rows on it, since an empty date in the range is ordinary.
 - **`Dates ingested` and `Dates rolled up` are separate lines.** The summary used to print the ingested dates under `Dates rolled up`, including after a failed normalize.
 
-Limits. Dates older than `--since` are not looked at: the default looks back `max_backfill_days` (3), and `backfill-rollups --dry-run` shows the whole retained range. A partly pruned date that gains more rows than the prune removed reads behind and is rebuilt from the rows that survive, which is the count rule of #177 and can only be the oldest retained date.
+Limits:
 
-`--dry-run` reports what a real run would act on: `Would roll up` lists the dates of the objects it selected plus the dates behind now, and `Not normalized` gives the count and date span of raw rows waiting. The second line is what shows a call that died between ingest and normalize, since its objects are on the ledger and select nothing.
+- **A failure that repeats is not repaired by running the command again.** One raw row damaged after it was written makes normalize raise on every call. The drain then ingests nothing and says how many rows wait and on which dates; it has no equivalent of the salvage's drop of damaged rows.
+- **A behind date older than `--since` that the call put no rows on is not looked at.** The default looks back `max_backfill_days` (3). `backfill-rollups --dry-run` shows the whole retained range.
+- **The drain normalizes against the wall clock**, the 30 days before now, not before the day it is draining.
+
+`--dry-run` reports what a real run would act on: `Would roll up` lists the dates of the objects it selected, the dates of rows waiting, and the dates behind now; `Not rolled up` names any date that would shrink; and `Not normalized` gives the count and dates of raw rows waiting. The waiting rows are what show a call that died between ingest and normalize, since its objects are on the ledger and select nothing, and nothing is behind until something is normalized. A dry run takes no lock and writes no data; it does record its own run row.
 
 ## Out of scope, noted for later
 

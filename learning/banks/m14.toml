@@ -411,7 +411,9 @@ database already contains rather than against the bucket itself.
 The other two are real, and they solve different problems:
 
 The already-ingested filter matches on the derived local snapshot path and is
-what makes re-running `sync-snapshots` a no-op. It only knows about objects this
+what keeps a re-run of `sync-snapshots` from ingesting an object twice (a re-run
+is not a no-op since issue #179: it still finishes what an earlier call left,
+see m14-q19). It only knows about objects this
 command previously drained. A snapshot the desktop fetched for itself never had
 a bucket key, so it is invisible to this filter.
 
@@ -813,14 +815,14 @@ prompt = """
 A `sync-snapshots` call ingests a day of objects and then fails in normalize.
 You run the command again and it finds nothing to select. Through v2.17.0 that
 second call returned at once. Why was that early return a defect and not a
-saving, and what does a call do now when it selects nothing?
+saving, and what does a call do now before it ingests anything?
 """
 rubric = [
   "The ledger row is committed with the object's rows, so an object counts as ingested before normalize or the rollup has run",
   "After a failure past that point every later call selects nothing, so a return above normalize and the rollup means no call ever finishes the work",
-  "Every call now normalizes whatever is unprocessed and rolls up each date from `--since` to today that is behind, whether or not it ingested",
+  "Every call now normalizes the rows already waiting first, then ingests, normalizes those, and rolls up each behind date from `--since` to today and on any date it put rows on",
+  "If the waiting rows cannot be normalized the call ingests nothing, because ingesting first would add a chunk of raw rows on every rerun of the same failure",
   "The rollup goes through the gap check: behind dates are written, and level, would-shrink and no-source-rows dates are left alone",
-  "A call whose normalize fails writes no rollup, and the next call does both",
 ]
 answer = """
 Because "nothing to select" and "nothing to do" are different facts, and the
@@ -842,19 +844,22 @@ yesterday and today, so an older date was left without a rollup for good.
 Nothing reported it. The drain could not repair its own failure, and the
 recovery in #175 drains a month of hours in day-sized calls.
 
-Now every call runs the same three steps under the lock: ingest what was
-selected, normalize whatever is unprocessed, and roll up every date from
-`--since` to today that is behind. The rollup goes through
-`backfill_rollups(only_behind=True)` from #177, so it writes a date only when
-the normalized rows outnumber what the rollup holds, and leaves alone a date
-that is level, would shrink, or has no normalized rows. Running the command
-again is the repair.
+Now every call runs the same steps under the lock. It normalizes the rows
+already waiting, ingests what was selected, normalizes those, and rolls up
+every date that is behind, among the dates from `--since` to today and the
+dates it put rows on. The write is `backfill_rollups(only_behind=True)` from
+#177, one behind date at a time, so a date is written only when its normalized
+rows outnumber what the rollup holds. Running the command again finishes a call
+that failed part way.
 
-Two things it deliberately does not do. A call whose normalize fails writes no
-rollup, because the cause is unknown inside the call and the next write belongs
-after someone has looked. And a date that would shrink is reported only when
-the call ingested for it, because the oldest retained date reads that way every
-day while the pruner works through it.
+The order matters as much as the steps. The waiting rows go first, and if they
+cannot be normalized the call ingests nothing. The first version of the fix
+ingested and then normalized, which meant that a failure repeating on every
+call (one row damaged after it was written) made each rerun add another chunk
+of raw rows and never reach a rollup. A repair that writes before it knows
+whether the last failure is still there makes the pile bigger. For the same
+reason a failed normalize is followed by no rollup: the cause is unknown inside
+the call, and the next write belongs after someone has looked.
 
 The general shape: a marker written at the start of a multi-step job says the
 first step is done. Code that uses it to decide whether the whole job is done

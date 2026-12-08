@@ -334,8 +334,8 @@ wow-forecaster evaluate-live-forecast [--realm SLUG] [--window-days N]
 ### Cloud Catch-up
 
 Drains hourly snapshots the cloud capture stored while this machine was asleep or
-off. Idempotent: re-running ingests nothing twice, and each call finishes what an
-earlier call left unnormalized or not rolled up. Setup and behavior:
+off. Idempotent: re-running ingests nothing twice, and each call first finishes
+what an earlier call left unnormalized or not rolled up. Setup and behavior:
 [Cloud Catch-up Ingestion](#cloud-catch-up-ingestion-sync-snapshots).
 
 ```bash
@@ -673,7 +673,7 @@ hour missed while this machine slept is unrecoverable from the API; draining the
 bucket is the only way those hours reach the database.
 
 ```bash
-wowfc sync-snapshots --dry-run          # list what would be ingested and rolled up, write nothing
+wowfc sync-snapshots --dry-run          # list what would be ingested and rolled up, write no data
 wowfc sync-snapshots                    # drain, normalize, roll up
 wowfc sync-snapshots --since 2026-07-20 # widen the window after a longer outage
 ```
@@ -689,26 +689,40 @@ entirely. The second matters because the desktop's own hourly run and the cloud
 capture fetch the *same* underlying AH snapshot, so without it an overlapping hour
 would be counted twice.
 
-Every call normalizes and rolls up, whether or not it ingested anything. An object
-is marked ingested as soon as its rows are in, so a call that fails in normalize
-or in the rollup, or dies between them, leaves rows and dates that no later call
-would select anything for. Each call therefore normalizes whatever is still
-unprocessed and then rolls up every date from `--since` to today that is behind
-(see [Rollup Repair](#rollup-repair) for the rule). What that means in practice:
+Every call finishes what an earlier call left, whether or not it ingests anything.
+An object is marked ingested as soon as its rows are in, so a call that fails in
+normalize or in the rollup, or dies between them, leaves rows and dates that no
+later call would select anything for. The order inside each call is:
 
-- A call that failed part way is finished by running the command again.
-- A call whose normalize fails writes no rollup, and exits 1.
-- A date the call ingested for and did not roll up is printed as `Not rolled up`
-  with its state and both counts. The usual case is the oldest retained date,
-  which reads `would shrink` while the pruner works through it. This does not
-  change the exit code.
+1. Normalize the raw rows already waiting.
+2. Ingest what was selected, and normalize that.
+3. Roll up every date that is behind, from `--since` to today and on any date
+   the call put rows on (see [Rollup Repair](#rollup-repair) for the rule).
+
+What that means in practice:
+
+- A call that failed or died part way is finished by running the command again.
+- If normalize fails, the call stops writing: rows already waiting that cannot be
+  normalized mean nothing is ingested (`Ingest : skipped`), and new rows that
+  cannot mean nothing is rolled up. It exits 1 and prints `Not normalized` with
+  the count of raw rows waiting and their dates. A failure that repeats on every
+  call, such as one row damaged after it was written, is not repaired by running
+  the command again.
 - `Dates ingested` and `Dates rolled up` are separate lines, because the first
   happens before normalize and the second only after it.
-- `--dry-run` prints `Would roll up` (the dates of the objects it selected plus
-  the dates behind now) and `Not normalized` (raw rows waiting, with the dates
-  they span).
-- Dates older than `--since` are not looked at; the default looks back 3 days.
-  `backfill-rollups --dry-run` shows the whole retained range.
+- `Not rolled up` names a date left unwritten, with its state and both counts,
+  at exit 0. A date that `would shrink` (its rollup holds more than its
+  normalized rows) is printed on every call. Nothing in the drain's range is ever
+  part pruned, so that state is not routine: it means a damaged count or lost
+  rows, and it is worth reading before going on.
+- Rollups are written for the configured realms only. Rows on any other realm are
+  ingested and normalized, and the realm is printed as `Other realms`.
+- `--dry-run` prints `Would roll up` (the dates of the objects it selected, the
+  dates of rows waiting, and the dates behind now), any `Not rolled up` date, and
+  `Not normalized`. No data is written.
+- A behind date older than `--since` that the call put no rows on is not looked
+  at; the default looks back 3 days. `backfill-rollups --dry-run` shows the whole
+  retained range.
 
 By default it looks back `cloud_sync.max_backfill_days` (3) and ingests at most
 `cloud_sync.max_objects_per_run` (96) objects, and it never reads past the

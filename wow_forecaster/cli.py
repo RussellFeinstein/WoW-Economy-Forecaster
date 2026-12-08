@@ -4092,7 +4092,7 @@ def sync_snapshots_cmd(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Report what would be ingested and rolled up, and touch nothing.",
+        help="Report what would be ingested and rolled up. No data is written.",
     ),
     limit: int | None = typer.Option(
         None,
@@ -4116,9 +4116,11 @@ def sync_snapshots_cmd(
     \b
     Idempotent: objects already ingested, and UTC hours this machine already
     captured for itself, are skipped, so re-running ingests nothing twice.
-    Every call still normalizes any rows an earlier call left and rolls up
-    each date from --since to today that is behind, so a call that failed or
-    died part way is finished by the next one.
+    Every call first normalizes any rows an earlier call left, and rolls up
+    each date that is behind, from --since to today and on any date it put
+    rows on. A call that failed or died part way is finished by the next one,
+    unless normalize fails again: then nothing is ingested and the rows
+    waiting are counted.
     Reads SNAPSHOT_S3_* from .env. See docs/cloud-capture.md.
 
     \b
@@ -4152,19 +4154,37 @@ def sync_snapshots_cmd(
     typer.echo(f"  Objects listed   : {result.listed}")
     typer.echo(f"  Selected         : {result.selected}")
     typer.echo(f"  Skipped          : {result.skips.total()} ({result.skips.summary()})")
+    def _echo_not_rolled_up() -> None:
+        for realm, obs_date, state, normalized, rolled_up in result.dates_not_rolled_up:
+            typer.echo(
+                f"  Not rolled up    : {obs_date} ({realm}) {state}, "
+                f"{normalized:,} normalized against {rolled_up:,} rolled up"
+            )
+
+    def _echo_waiting() -> None:
+        # None is a count that could not be read, which is not zero.
+        if result.rows_waiting is None:
+            typer.echo("  Not normalized   : not read")
+        elif result.rows_waiting:
+            dates = result.rows_waiting_dates
+            span = f", {dates[0]} to {dates[-1]}" if dates else ""
+            typer.echo(
+                f"  Not normalized   : {result.rows_waiting:,} raw rows waiting{span}"
+            )
+
     if result.dry_run:
         if result.dates_would_roll_up:
             typer.echo(f"  Would roll up    : {', '.join(result.dates_would_roll_up)}")
-        if result.rows_waiting and result.rows_waiting_span:
-            oldest, newest = result.rows_waiting_span
-            typer.echo(
-                f"  Not normalized   : {result.rows_waiting:,} raw rows waiting, "
-                f"{oldest} to {newest}"
-            )
+        _echo_not_rolled_up()
+        _echo_waiting()
         typer.echo("")
         typer.echo("[OK] sync-snapshots dry run complete (nothing was written).")
         return
 
+    if result.ingest_skipped:
+        typer.echo(
+            "  Ingest           : skipped, rows an earlier call left could not be normalized"
+        )
     typer.echo(f"  Ingested         : {result.ingested}")
     typer.echo(f"  Observations     : {result.observations_inserted:,} inserted")
     if result.items_skipped_fk:
@@ -4179,11 +4199,13 @@ def sync_snapshots_cmd(
         typer.echo(f"  Dates ingested   : {', '.join(result.dates_touched)}")
     if result.dates_rolled_up:
         typer.echo(f"  Dates rolled up  : {', '.join(result.dates_rolled_up)}")
-    for obs_date, state, normalized, rolled_up in result.dates_not_rolled_up:
+    _echo_not_rolled_up()
+    if result.other_realms:
         typer.echo(
-            f"  Not rolled up    : {obs_date} {state} "
-            f"({normalized:,} normalized against {rolled_up:,} rolled up)"
+            f"  Other realms     : {', '.join(result.other_realms)} "
+            "(ingested, not rolled up: not in the config)"
         )
+    _echo_waiting()
     if result.truncated:
         typer.echo(
             f"  Capped           : {result.skips.over_limit} more objects waiting; "
