@@ -793,6 +793,30 @@ def _killed(self) -> bool:
     raise RuntimeError("killed after ingest")
 
 
+@pytest.fixture
+def drain(tmp_path):
+    """The real stage on a stub bucket: ``add`` captures, then ``run`` a call."""
+    db_file = _make_db(tmp_path, [190_001])
+    stub = StubS3()
+    handle = SimpleNamespace(db=db_file, stub=stub)
+
+    def configure(**overrides):
+        handle.config = _make_config(tmp_path, db_file, **overrides)
+
+    def add(*moments, realm="us", item_id=190_001):
+        for moment in moments:
+            stub.objects[_key(moment)] = _envelope_bytes(
+                [_record(item_id, realm=realm)]
+            )
+
+    def run(**kwargs):
+        return _run_sync(handle.config, stub, db_file, **kwargs)
+
+    handle.configure, handle.add, handle.run = configure, add, run
+    configure()
+    return handle
+
+
 class TestOwedRollups:
     """A drain call rolls up every date it owes, not only the dates it ingested.
 
@@ -801,28 +825,6 @@ class TestOwedRollups:
     clock, whose 30-day window is nowhere near these July dates, so each call
     screens on batch statistics and flags nothing.
     """
-
-    @pytest.fixture
-    def drain(self, tmp_path):
-        db_file = _make_db(tmp_path, [190_001])
-        stub = StubS3()
-        handle = SimpleNamespace(db=db_file, stub=stub)
-
-        def configure(**overrides):
-            handle.config = _make_config(tmp_path, db_file, **overrides)
-
-        def add(*moments, realm="us", item_id=190_001):
-            for moment in moments:
-                stub.objects[_key(moment)] = _envelope_bytes(
-                    [_record(item_id, realm=realm)]
-                )
-
-        def run(**kwargs):
-            return _run_sync(handle.config, stub, db_file, **kwargs)
-
-        handle.configure, handle.add, handle.run = configure, add, run
-        configure()
-        return handle
 
     def _leave_behind(self, drain, *moments, **run_kwargs):
         """Ingest and normalize these captures while the rollup is refused."""
