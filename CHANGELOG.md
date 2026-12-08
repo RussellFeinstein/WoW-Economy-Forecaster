@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.17.1] - 2026-12-07
+
 ### Fixed
 - `sync-snapshots` now finishes what an earlier call left (issue #179). A call that ingested and then failed in normalize or in the rollup, or died between them, used to leave its dates without a rollup for good, because every later call found nothing to select and returned before either step. Every call now normalizes the rows already waiting, ingests, and rolls up each date that is behind, from `--since` to today and on any date it put rows on. Running the command again finishes a call that failed part way.
 - The `sync-snapshots` summary printed the dates a call had ingested under `Dates rolled up`, including after a failed normalize. `Dates ingested` and `Dates rolled up` are now separate lines, and the second lists only what was written.
