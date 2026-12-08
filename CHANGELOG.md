@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-07
+
 ### Added
 - `salvage-observations` copies the raw hours that only a damaged database file still holds into the configured database, then normalizes and rolls up each UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178), one of the gates for the recovery in [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175)). `--from-db` names the old file, `--until` and `--since` bound the dates, `--dry-run` lists what would be copied and writes nothing, and `--limit-days` stops after that many dates.
   - The old file is opened immutable and is never changed: no lock is taken and no `-wal` or `-shm` file appears beside it. A file with a pending `-wal` or `-journal`, or with no index on `observed_at`, is refused.
