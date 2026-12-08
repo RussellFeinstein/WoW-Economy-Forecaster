@@ -1022,6 +1022,8 @@ class TestOwedRollups:
         assert (_counts(drain.db, YESTERDAY), _counts(drain.db, TODAY)) == ((1, 1), (1, 1))
         assert result.ingested == 1
         assert result.dates_rolled_up == [YESTERDAY, TODAY]
+        # The config realm is the realm, not another one.
+        assert result.other_realms == []
 
     def test_a_date_that_gains_rows_is_rolled_up_again(self, drain):
         drain.add(_at(27))
@@ -1078,6 +1080,36 @@ class TestOwedRollups:
         assert finished.ingested == 1
         assert finished.normalized_rows == 2
         assert finished.dates_rolled_up == [YESTERDAY, TODAY]
+
+    def test_a_stuck_call_with_nothing_selected_does_not_say_it_skipped_an_ingest(
+        self, drain, monkeypatch
+    ):
+        self._die_after_ingest(drain, monkeypatch, _at(27))
+        _sql(drain.db, _REFUSE_NORMALIZE)
+
+        stuck = drain.run()  # nothing new in the bucket
+
+        assert stuck.selected == 0
+        assert stuck.ingest_skipped is False
+        assert (stuck.rows_waiting, stuck.rows_waiting_dates) == (1, [YESTERDAY])
+        assert [name for name, _ in stuck.failures] == ["normalize"]
+
+    def test_a_waiting_count_that_cannot_be_read_is_none_and_not_zero(
+        self, drain, monkeypatch
+    ):
+        from wow_forecaster.pipeline.sync_stage import SyncSnapshotsStage
+
+        def unreadable(self):
+            raise sqlite3.OperationalError("disk I/O error")
+
+        stage = SyncSnapshotsStage(config=drain.config, db_path=drain.db)
+        monkeypatch.setattr(SyncSnapshotsStage, "_waiting_by_date", unreadable)
+
+        stage._note_waiting()
+
+        # Zero would say the rows were taken.
+        assert stage.result.rows_waiting is None
+        assert stage.result.rows_waiting_dates == []
 
     def test_a_normalize_that_fails_after_a_batch_reports_the_rows_it_did_take(self, drain):
         drain.configure(normalize_batch_size=1)
@@ -1277,6 +1309,38 @@ class TestOwedRollups:
         assert result.dates_not_rolled_up == [("us", YESTERDAY, "would shrink", 1, 101)]
         assert result.dates_would_roll_up == []
         assert _counts(drain.db, YESTERDAY) == (1, 101)
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            ("2026-07-22", True),
+            ("2o26-07-22", False),
+            ("20260722", False),
+            ("2026-W30-1", False),
+            ("2026-7-22", False),
+            ("2026-07-22T09", False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_only_a_full_iso_date_is_taken_for_a_date(self, text, expected):
+        from wow_forecaster.pipeline.sync_stage import _is_iso_date
+
+        assert _is_iso_date(text) is expected
+
+    def test_a_waiting_row_with_a_damaged_date_is_counted_and_not_looked_up(self, drain):
+        # The key is not a date, so asking the rollup about it would raise.
+        _sql(
+            drain.db,
+            "INSERT INTO market_observations_raw "
+            "(item_id, realm_slug, faction, observed_at, source) "
+            "VALUES (190001, 'us', 'neutral', '2o26-07-22T09:16:00', 'blizzard_api');",
+        )
+
+        result = drain.run(dry_run=True)
+
+        assert (result.rows_waiting, result.rows_waiting_dates) == (1, ["2o26-07-22"])
+        assert result.dates_would_roll_up == []
 
     def test_a_dry_run_does_not_wait_for_the_lock(self, drain):
         # A wait of zero makes a call that wants the lock fail at once.

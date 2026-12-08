@@ -195,6 +195,17 @@ class TestOutput:
         ) in lines
         assert result.exit_code == 1
 
+    def test_a_waiting_count_that_could_not_be_read_is_printed_as_not_read(
+        self, monkeypatch
+    ):
+        _patch_sync(
+            monkeypatch,
+            SyncResult(failures=[("normalize", "boom")], rows_waiting=None),
+        )
+        result = runner.invoke(app, ["sync-snapshots"])
+        assert "  Not normalized   : not read" in result.output.splitlines()
+        assert result.exit_code == 1
+
     def test_a_call_held_back_by_waiting_rows_says_it_ingested_nothing(self, monkeypatch):
         _patch_sync(
             monkeypatch,
