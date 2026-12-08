@@ -179,7 +179,7 @@ tests/
 | ML | **LightGBM** | Fast training, handles mixed types, interpretable feature importances |
 | HTTP | **httpx** | Async-capable, used for Blizzard OAuth2 + API calls |
 | Reporting | **CLI-first + optional Streamlit** | Terminal reports work headlessly; Streamlit is zero-cost when not needed |
-| Tests | **pytest** | Standard; 1,991 tests across 24 groups |
+| Tests | **pytest** | Standard; 2,044 tests across 24 groups |
 
 ### Transfer Learning Architecture
 
@@ -334,7 +334,8 @@ wow-forecaster evaluate-live-forecast [--realm SLUG] [--window-days N]
 ### Cloud Catch-up
 
 Drains hourly snapshots the cloud capture stored while this machine was asleep or
-off. Idempotent, so re-running is a no-op. Setup and behavior:
+off. Idempotent: re-running ingests nothing twice, and each call first finishes
+what an earlier call left unnormalized or not rolled up. Setup and behavior:
 [Cloud Catch-up Ingestion](#cloud-catch-up-ingestion-sync-snapshots).
 
 ```bash
@@ -672,22 +673,56 @@ hour missed while this machine slept is unrecoverable from the API; draining the
 bucket is the only way those hours reach the database.
 
 ```bash
-wowfc sync-snapshots --dry-run          # list what would be ingested, write nothing
+wowfc sync-snapshots --dry-run          # list what would be ingested and rolled up, write no data
 wowfc sync-snapshots                    # drain, normalize, roll up
 wowfc sync-snapshots --since 2026-07-20 # widen the window after a longer outage
 ```
 
 Each object runs through the same ingest path a live fetch uses, so the snapshot
 lands on disk exactly where the local pipeline would have written it, with the
-same `_meta` envelope and the same item foreign-key guard. Normalization and daily
-rollups run afterwards for every UTC date touched.
+same `_meta` envelope and the same item foreign-key guard.
 
-The command is idempotent, so it is safe to run at any time and re-running is a
-no-op. Two rules make it so: an object already ingested is skipped by its snapshot
-path, and a UTC hour that already holds observations is skipped entirely. The
-second matters because the desktop's own hourly run and the cloud capture fetch
-the *same* underlying AH snapshot, so without it an overlapping hour would be
-counted twice.
+The command is idempotent, so it is safe to run at any time and re-running
+ingests nothing twice. Two rules make it so: an object already ingested is skipped
+by its snapshot path, and a UTC hour that already holds observations is skipped
+entirely. The second matters because the desktop's own hourly run and the cloud
+capture fetch the *same* underlying AH snapshot, so without it an overlapping hour
+would be counted twice.
+
+Every call finishes what an earlier call left, whether or not it ingests anything.
+An object is marked ingested as soon as its rows are in, so a call that fails in
+normalize or in the rollup, or dies between them, leaves rows and dates that no
+later call would select anything for. The order inside each call is:
+
+1. Normalize the raw rows already waiting.
+2. Ingest what was selected, and normalize that.
+3. Roll up every date that is behind, from `--since` to today and on any date
+   the call put rows on (see [Rollup Repair](#rollup-repair) for the rule).
+
+What that means in practice:
+
+- A call that failed or died part way is finished by running the command again.
+- If normalize fails, the call stops writing: rows already waiting that cannot be
+  normalized mean nothing is ingested (`Ingest : skipped`), and new rows that
+  cannot mean nothing is rolled up. It exits 1 and prints `Not normalized` with
+  the count of raw rows waiting and their dates. A failure that repeats on every
+  call, such as one row damaged after it was written, is not repaired by running
+  the command again.
+- `Dates ingested` and `Dates rolled up` are separate lines, because the first
+  happens before normalize and the second only after it.
+- `Not rolled up` names a date left unwritten, with its state and both counts,
+  at exit 0. A date that `would shrink` (its rollup holds more than its
+  normalized rows) is printed on every call. Nothing in the drain's range is ever
+  part pruned, so that state is not routine: it means a damaged count or lost
+  rows, and it is worth reading before going on.
+- Rollups are written for the configured realms only. Rows on any other realm are
+  ingested and normalized, and the realm is printed as `Other realms`.
+- `--dry-run` prints `Would roll up` (the dates of the objects it selected, the
+  dates of rows waiting, and the dates behind now), any `Not rolled up` date, and
+  `Not normalized`. No data is written.
+- A behind date older than `--since` that the call put no rows on is not looked
+  at; the default looks back 3 days. `backfill-rollups --dry-run` shows the whole
+  retained range.
 
 By default it looks back `cloud_sync.max_backfill_days` (3) and ingests at most
 `cloud_sync.max_objects_per_run` (96) objects, and it never reads past the
@@ -785,7 +820,7 @@ Freshness badges: Every tab shows a green/orange/red badge (`FRESH` / `STALE` / 
 ## Running Tests
 
 ```bash
-# All 1,991 tests
+# All 2,044 tests
 pytest
 
 # With coverage

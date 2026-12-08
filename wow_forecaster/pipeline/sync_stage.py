@@ -25,6 +25,26 @@ Design notes:
   run retries it.  One bad object does not abandon the rest of the backlog.
 - **Holds the hourly lock** for the write phase so a catch-up run and an
   overrunning hourly run never write concurrently.
+- **Every call finishes what an earlier call left, not only its own ingest**
+  (issue #179).  The ledger marks an object ingested as soon as its rows are
+  in, so a call that fails or dies after that leaves rows and dates no later
+  call selects anything for.  The order inside the lock is: normalize the
+  rows already waiting, ingest what was selected, normalize those, then roll
+  up every date from ``since`` to today, and every date the call put rows on,
+  that is behind.  The write goes through ``backfill_rollups(only_behind=
+  True)``, one behind date at a time.  A date that is level, would shrink or
+  has no normalized rows is left alone, and one that would shrink is always
+  named.
+- **A normalize that fails stops the call's writes.**  If the rows already
+  waiting cannot be normalized, nothing is ingested; if the new rows cannot,
+  nothing is rolled up.  The cause is not known inside the call, and the next
+  write belongs after someone has looked at why.  A failure that repeats (one
+  row damaged after it was written) is not repaired here: the call says how
+  many rows wait and on which dates.
+- **Rollups are written for the config realms only.**  Rows on any other
+  realm are ingested, normalized and named on the result.
+- A behind date older than ``since`` that this call put no rows on is not
+  looked at; ``backfill-rollups --dry-run`` shows the whole retained range.
 """
 
 from __future__ import annotations
@@ -49,6 +69,20 @@ from wow_forecaster.pipeline.ingest import parse_blizzard_records
 logger = logging.getLogger(__name__)
 
 SOURCE = "blizzard_api"
+
+
+def _is_iso_date(text: str) -> bool:
+    """True for ``YYYY-MM-DD`` and nothing else.
+
+    A waiting row's date is read out of the database as text.  One that was
+    damaged out of its date is still counted as waiting, but it is not handed
+    to the rollup, which would refuse the whole range on it.
+    """
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return False
+    return len(text) == 10
 
 
 class SyncSnapshotsStage(PipelineStage):
@@ -141,6 +175,7 @@ class SyncSnapshotsStage(PipelineStage):
         if dry_run:
             selected = self._select(keys, since, now, retention_cutoff, max_objects)
             self._log_selection(selected, since)
+            self._preview(selected, since, now)
             return 0
 
         # The lock is taken before coverage is read, not after: an hourly run
@@ -150,17 +185,31 @@ class SyncSnapshotsStage(PipelineStage):
         with hourly_lock(lock_path, wait_seconds=cfg.lock_wait_seconds):
             selected = self._select(keys, since, now, retention_cutoff, max_objects)
             self._log_selection(selected, since)
-            if not selected:
-                return 0
 
-            known_item_ids = self._load_known_item_ids()
-            realms, dates = self._ingest_objects(selected, run, known_item_ids)
+            # Rows an earlier call left go first (issue #179).  The ledger marks
+            # an object ingested as soon as its rows are in, so a call that
+            # failed or died after that leaves rows and dates no later call
+            # would select anything for.  Every call finishes them, and does it
+            # before it ingests: if those rows cannot be normalized, a call
+            # that ingested first would add another chunk of raw rows on every
+            # rerun and never reach a rollup.
+            left = self._waiting_by_date()
+            realms: set[str] = set()
+            dates: set[str] = set()
+            ready = self._normalize() if left else True
+            if not ready:
+                result.ingest_skipped = bool(selected)
+            elif selected:
+                known_item_ids = self._load_known_item_ids()
+                realms, dates = self._ingest_objects(selected, run, known_item_ids)
+                if result.observations_inserted:
+                    ready = self._normalize()
 
-            if result.ingested == 0:
-                return 0
-
-            if self._normalize():
-                self._rollup(realms, dates)
+            if ready:
+                touched = dates | {key for key, _ in left if _is_iso_date(key)}
+                self._rollup(realms, touched, since, now)
+            else:
+                self._note_waiting()
 
         return result.observations_inserted
 
@@ -282,41 +331,215 @@ class SyncSnapshotsStage(PipelineStage):
         return realms, dates
 
     def _normalize(self) -> bool:
-        """Run NormalizeStage over the newly inserted rows.  True on success."""
+        """Run NormalizeStage over every unprocessed row.  True on success.
+
+        The count added to the result is the rows it took, read before and
+        after, and not the run's own total: a run that fails after committing
+        batches has taken rows and returns nothing.
+        """
         from wow_forecaster.pipeline.normalize import NormalizeStage
 
+        before = self._count_waiting()
         try:
-            norm_run = NormalizeStage(
-                config=self.config, db_path=self.db_path
-            ).run()
-            self.result.normalized_rows = norm_run.rows_processed or 0
-            logger.info("Normalized %d observations", self.result.normalized_rows)
-            return True
+            NormalizeStage(config=self.config, db_path=self.db_path).run()
+            succeeded = True
         except Exception as exc:
-            # Rollups read normalized rows, so there is nothing to roll up if
-            # this failed.  Recorded as a failure so the CLI exits nonzero.
+            # No rollup is written in a call whose normalize failed, and
+            # nothing more is ingested: the cause is not known here, and the
+            # next write belongs after someone has looked.  Recorded as a
+            # failure so the CLI exits nonzero.
             self.result.failures.append(("normalize", str(exc)))
             logger.error("NormalizeStage failed: %s", exc, exc_info=True)
-            return False
+            succeeded = False
+        after = self._count_waiting()
+        if before is not None and after is not None:
+            self.result.normalized_rows += before - after
+            logger.info("Normalized %d observations", before - after)
+        return succeeded
 
-    def _rollup(self, realms: set[str], dates: set[str]) -> None:
-        """Upsert daily rollups for every (realm, UTC date) the drain touched."""
+    def _count_waiting(self) -> int | None:
+        """Raw rows normalize has not taken, or None when that cannot be read."""
+        import sqlite3
+
         from wow_forecaster.db.connection import get_connection
-        from wow_forecaster.db.rollup import upsert_rollups_for_date
+        from wow_forecaster.db.repositories.market_repo import (
+            MarketObservationRepository,
+        )
 
-        targets = sorted(realms) or list(self.config.realms.defaults)
         try:
             with self._connect(get_connection) as conn:
-                for realm in targets:
-                    for obs_date in sorted(dates):
-                        arch_n, item_n = upsert_rollups_for_date(conn, realm, obs_date)
-                        logger.info(
-                            "Rollup updated for realm=%s date=%s: arch=%d item=%d",
-                            realm, obs_date, arch_n, item_n,
-                        )
+                return MarketObservationRepository(conn).count_unprocessed()
+        except sqlite3.Error as exc:
+            logger.error("Could not count unprocessed rows: %s", exc)
+            return None
+
+    def _waiting_by_date(self) -> list[tuple[str, int]]:
+        """Unprocessed raw rows by the date text they carry, oldest first."""
+        from wow_forecaster.db.connection import get_connection
+        from wow_forecaster.db.repositories.market_repo import (
+            MarketObservationRepository,
+        )
+
+        with self._connect(get_connection) as conn:
+            return MarketObservationRepository(conn).get_unprocessed_dates()
+
+    def _note_waiting(self) -> None:
+        """After a failed normalize, put what is still waiting on the result.
+
+        A count that cannot be read is recorded as None and printed as such.
+        Zero would say the rows were taken.
+        """
+        import sqlite3
+
+        try:
+            waiting = self._waiting_by_date()
+        except sqlite3.Error as exc:
+            logger.error("Could not read the unprocessed rows: %s", exc)
+            self.result.rows_waiting = None
+            return
+        self.result.rows_waiting = sum(count for _, count in waiting)
+        self.result.rows_waiting_dates = [key for key, _ in waiting]
+
+    def _rollup(
+        self,
+        realms: set[str],
+        touched: set[str],
+        since: datetime,
+        now: datetime,
+    ) -> None:
+        """Roll up every date this call owes a rollup (issue #179).
+
+        The dates looked at are every date from ``since`` to today, plus the
+        dates this call put rows on (``touched``: the dates it ingested and
+        the dates of rows an earlier call left, which may be older than
+        ``since``).  Without the second part a call would normalize rows on a
+        date and leave it with no rollup and no word about it.
+
+        Each date's gap is read with no lock.  Only a date that is behind goes
+        to ``backfill_rollups(only_behind=True)``, alone, which reads its gap
+        again and writes under one ``BEGIN IMMEDIATE`` (issue #177).  Handing
+        that function the whole range would count every date under the write
+        lock, behind or not, in transactions that follow one another with no
+        gap another writer can use; the daily forecast and the backup do not
+        take the hourly lock and give up on a busy database after 30 seconds.
+        One date at a time also means a failure part way leaves the dates
+        already written on the result.
+
+        Rollups are written for the config realms only.  A realm string read
+        out of an object is not a reason to create a durable rollup row for
+        it; rows on any other realm are ingested, normalized and named on the
+        result.
+
+        A date left unwritten is reported when it would shrink, on every call:
+        no date in this range is ever part pruned (the pruner's cutoff is a
+        calendar date and that date is kept whole), so a rollup above its
+        normalized rows means a damaged count or lost rows.  A date with no
+        rows that count is reported only when this call put rows on it, since
+        an empty date in the range is ordinary.
+        """
+        from wow_forecaster.db.connection import get_connection
+        from wow_forecaster.db.rollup import (
+            RollupGapState,
+            backfill_rollups,
+            rollup_gap,
+        )
+
+        result = self.result
+        config_realms = list(self.config.realms.defaults)
+        result.other_realms = sorted(realms - set(config_realms))
+
+        days = sorted(touched | self._days_in_range(since, now))
+        written: set[str] = set()
+        try:
+            with self._connect(get_connection) as conn:
+                for realm in config_realms:
+                    for obs_date in days:
+                        gap = rollup_gap(conn, realm, obs_date, obs_date)[0]
+                        if gap.state is RollupGapState.BEHIND:
+                            done = backfill_rollups(
+                                conn, realm, start=obs_date, end=obs_date, only_behind=True
+                            )
+                            if done.written:
+                                written.add(obs_date)
+                                logger.info(
+                                    "Rollup written for realm=%s date=%s", realm, obs_date
+                                )
+                                continue
+                            # Another writer moved it between the two reads.
+                            gap = done.skipped[0]
+                        if self._is_reported(gap, touched):
+                            result.dates_not_rolled_up.append(
+                                (
+                                    realm,
+                                    gap.obs_date,
+                                    gap.state.value,
+                                    gap.normalized_rows,
+                                    gap.rollup_rows,
+                                )
+                            )
         except Exception as exc:
-            self.result.failures.append(("rollup", str(exc)))
+            result.failures.append(("rollup", str(exc)))
             logger.error("Rollup step failed: %s", exc, exc_info=True)
+        result.dates_rolled_up = sorted(written)
+
+    @staticmethod
+    def _days_in_range(since: datetime, now: datetime) -> set[str]:
+        """Every UTC date from ``since`` to ``now``; none when since is later."""
+        days: set[str] = set()
+        day = since.date()
+        while day <= now.date():
+            days.add(day.isoformat())
+            day += timedelta(days=1)
+        return days
+
+    @staticmethod
+    def _is_reported(gap, touched: set[str]) -> bool:
+        """Whether a date left unwritten belongs in the summary."""
+        from wow_forecaster.db.rollup import RollupGapState
+
+        if gap.state is RollupGapState.WOULD_SHRINK:
+            return True
+        return gap.state is RollupGapState.NO_SOURCE_ROWS and gap.obs_date in touched
+
+    def _preview(self, selected, since: datetime, now: datetime) -> None:
+        """Fill the result with what a real run would act on.  Reads only.
+
+        ``dates_would_roll_up`` is the dates of the objects selected, the
+        dates of raw rows still waiting for normalize, and the dates in range
+        that are behind now.  The waiting rows matter after a call that died
+        between ingest and normalize: its objects are on the ledger and so
+        select nothing, and nothing is behind yet because nothing is
+        normalized.  What normalize will flag is not knowable here, so this
+        is the list of dates a real run would look at, not a count.
+        """
+        from wow_forecaster.db.connection import get_connection
+        from wow_forecaster.db.rollup import RollupGapState, rollup_gap
+
+        result = self.result
+        waiting = self._waiting_by_date()
+        result.rows_waiting = sum(count for _, count in waiting)
+        result.rows_waiting_dates = [key for key, _ in waiting]
+
+        left = {key for key, _ in waiting if _is_iso_date(key)}
+        owed = {obj.captured_at.date().isoformat() for obj in selected} | left
+        days = sorted(owed | self._days_in_range(since, now))
+        with self._connect(get_connection) as conn:
+            for realm in self.config.realms.defaults:
+                for obs_date in days:
+                    gap = rollup_gap(conn, realm, obs_date, obs_date)[0]
+                    if gap.state is RollupGapState.BEHIND:
+                        owed.add(obs_date)
+                    elif gap.state is RollupGapState.WOULD_SHRINK:
+                        result.dates_not_rolled_up.append(
+                            (
+                                realm,
+                                gap.obs_date,
+                                gap.state.value,
+                                gap.normalized_rows,
+                                gap.rollup_rows,
+                            )
+                        )
+        result.dates_would_roll_up = sorted(owed)
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 

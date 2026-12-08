@@ -108,6 +108,79 @@ class TestGetCoveredHours:
         assert "observed_at>" in plan
 
 
+class TestGetUnprocessedDates:
+    """Raw rows normalize has not taken yet, by UTC date (issue #179).
+
+    The drain reads this before it ingests, to finish what an earlier call
+    left, and a dry run prints it.
+    """
+
+    def test_empty_table_has_nothing_waiting(self, in_memory_db):
+        repo = MarketObservationRepository(in_memory_db)
+        assert repo.get_unprocessed_dates() == []
+
+    def test_counts_the_rows_on_each_date_oldest_first(self, in_memory_db):
+        for stamp in (
+            "2026-07-23T00:16:00",
+            "2026-07-21T23:16:00",
+            "2026-07-21T09:16:00.123456",
+            "2026-07-22T09:16:00",
+        ):
+            _insert_obs(in_memory_db, stamp)
+        repo = MarketObservationRepository(in_memory_db)
+        assert repo.get_unprocessed_dates() == [
+            ("2026-07-21", 2),
+            ("2026-07-22", 1),
+            ("2026-07-23", 1),
+        ]
+
+    def test_processed_rows_are_left_out(self, in_memory_db):
+        _insert_obs(in_memory_db, "2026-07-20T09:16:00")
+        in_memory_db.execute("UPDATE market_observations_raw SET is_processed = 1;")
+        _insert_obs(in_memory_db, "2026-07-22T09:16:00")
+        repo = MarketObservationRepository(in_memory_db)
+        assert repo.get_unprocessed_dates() == [("2026-07-22", 1)]
+
+    def test_a_table_of_processed_rows_has_nothing_waiting(self, in_memory_db):
+        _insert_obs(in_memory_db, "2026-07-20T09:16:00")
+        in_memory_db.execute("UPDATE market_observations_raw SET is_processed = 1;")
+        repo = MarketObservationRepository(in_memory_db)
+        assert repo.get_unprocessed_dates() == []
+
+    def test_a_date_that_does_not_read_as_one_is_still_counted(self, in_memory_db):
+        """A damaged date must not vanish from the count or break the caller.
+
+        The caller turns each key into a date to roll up, so a key that is
+        not one is handed back as it is and left for the caller to refuse.
+        """
+        _insert_obs(in_memory_db, "2026-07-22T09:16:00")
+        _insert_obs(in_memory_db, "2o26-07-22T09:16:00")
+        repo = MarketObservationRepository(in_memory_db)
+        assert repo.get_unprocessed_dates() == [("2026-07-22", 1), ("2o26-07-22", 1)]
+
+    def test_both_reads_stay_inside_the_unprocessed_index(self, in_memory_db):
+        """Processed rows are the whole table but for a call's worth.
+
+        The partial index holds only the rows waiting, so a read that names it
+        costs what is waiting.  A scan of the table, or a walk along the
+        ``observed_at`` index looking for unprocessed rows, costs the table.
+        """
+        from wow_forecaster.db.repositories import market_repo
+
+        for statement in (
+            market_repo.UNPROCESSED_COUNT_SQL,
+            market_repo.UNPROCESSED_DATES_SQL,
+        ):
+            plan = " ".join(
+                row[3]
+                for row in in_memory_db.execute(
+                    f"EXPLAIN QUERY PLAN {statement}"
+                ).fetchall()
+            )
+            assert "idx_obs_raw_unprocessed" in plan, plan
+            assert "idx_obs_raw_observed" not in plan, plan
+
+
 class TestGetIngestedPathsSince:
     def _snapshot(self, path: str, fetched_at: datetime, success: bool = True):
         return IngestionSnapshot(

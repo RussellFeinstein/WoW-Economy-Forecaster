@@ -132,6 +132,30 @@ class SyncResult:
     skips:                 SkipCounts = field(default_factory=SkipCounts)
     dates_touched:         list[str] = field(default_factory=list)
     failures:              list[tuple[str, str]] = field(default_factory=list)
+    # Issue #179.  dates_touched is what the call ingested; these say what
+    # happened after that.
+    #   dates_rolled_up      dates whose rollup was written
+    #   dates_not_rolled_up  dates left unwritten that the operator should
+    #                        see, as (realm, date, state, normalized rows,
+    #                        rollup rows): any date that would shrink, and a
+    #                        date the call put rows on that has none counting
+    #   dates_would_roll_up  dry run only: the dates a real run would look at
+    #   rows_waiting         raw rows not normalized, after a failed normalize
+    #                        or in a dry run; None when the count could not be
+    #                        read, which is not zero
+    #   rows_waiting_dates   the date text those rows carry, oldest first
+    #   other_realms         realms ingested that are not in the config, and
+    #                        so not rolled up
+    #   ingest_skipped       objects were selected and none was ingested,
+    #                        because rows already waiting could not be
+    #                        normalized
+    dates_rolled_up:       list[str] = field(default_factory=list)
+    dates_not_rolled_up:   list[tuple[str, str, str, int, int]] = field(default_factory=list)
+    dates_would_roll_up:   list[str] = field(default_factory=list)
+    rows_waiting:          int | None = 0
+    rows_waiting_dates:    list[str] = field(default_factory=list)
+    other_realms:          list[str] = field(default_factory=list)
+    ingest_skipped:        bool = False
 
 
 # ── Key and path mapping ──────────────────────────────────────────────────────
@@ -175,8 +199,8 @@ def select_objects_to_ingest(
     2. Captures older than ``retention_cutoff`` are dropped. ``SnapshotPruner``
        deletes rows by ``observed_at`` on the next hourly run, so ingesting them
        would write rows destined for immediate deletion (API ToS section 2.r).
-    3. Objects already ingested are dropped, which is what makes re-running a
-       no-op.
+    3. Objects already ingested are dropped, which is what keeps a re-run from
+       ingesting an object twice.
     4. Objects whose UTC hour already has local observations are dropped. The
        desktop's own hourly run and the cloud capture fetch the *same* AH
        snapshot (``fetched_at`` is client-side wall clock, not the snapshot's own

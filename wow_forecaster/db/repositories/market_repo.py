@@ -13,6 +13,27 @@ from wow_forecaster.models.market import NormalizedMarketObservation, RawMarketO
 
 logger = logging.getLogger(__name__)
 
+# The rows normalize has not taken yet (issue #179).  Two statements, and both
+# have to stay inside the partial index idx_obs_raw_unprocessed, which holds
+# only those rows: processed rows are the whole table but for a call's worth,
+# so a read that scans the table, or walks the observed_at index looking for
+# unprocessed rows, costs the table.  A test pins both plans.  The count is
+# answered from the index alone; the dates statement visits each waiting row
+# for its observed_at, so it costs what is waiting.
+UNPROCESSED_COUNT_SQL = """
+SELECT COUNT(*)
+FROM market_observations_raw
+WHERE is_processed = 0
+"""
+
+UNPROCESSED_DATES_SQL = """
+SELECT substr(observed_at, 1, 10) AS obs_date, COUNT(*) AS waiting
+FROM market_observations_raw
+WHERE is_processed = 0
+GROUP BY obs_date
+ORDER BY obs_date
+"""
+
 
 class MarketObservationRepository(BaseRepository):
     """Read/write access to ``market_observations_raw`` and
@@ -149,6 +170,30 @@ class MarketObservationRepository(BaseRepository):
             (limit,),
         )
         return [_row_to_raw(r) for r in rows]
+
+    def count_unprocessed(self) -> int:
+        """Count the raw rows normalize has not taken."""
+        return int(self.conn.execute(UNPROCESSED_COUNT_SQL).fetchone()[0])
+
+    def get_unprocessed_dates(self) -> list[tuple[str, int]]:
+        """Count the raw rows normalize has not taken, by the date they carry.
+
+        ``sync-snapshots`` reads this before it ingests.  A call that died
+        between its ingest and its normalize leaves rows here that no object
+        selection shows, since their objects are already on the ledger, and
+        the dates say which rollups those rows are owed.
+
+        Returns:
+            ``(date text, rows)`` pairs, oldest first; empty when nothing is
+            waiting.  The date is the first ten characters of ``observed_at``
+            as stored.  A row whose date was damaged is still counted, under
+            whatever those characters are, and it is the caller's job not to
+            treat that key as a date.
+        """
+        return [
+            (str(row[0]), int(row[1]))
+            for row in self.conn.execute(UNPROCESSED_DATES_SQL).fetchall()
+        ]
 
     def mark_processed(self, obs_ids: list[int]) -> int:
         """Mark raw observations as processed (``is_processed = 1``).

@@ -156,8 +156,11 @@ is that it stays empty.
    selection keeps one per UTC hour, so `max_objects_per_run = 96` does not bite
    and `over_limit` stays 0. Read the full output block: `Selected`,
    `Skipped (hour_covered=..., duplicate_hour=...)`, `Ingested`, `Observations
-   inserted`, `Normalized`, `Dates rolled up`. Exit code must be 0 with no
-   `[FAIL]` lines.
+   inserted`, `Normalized`, `Dates ingested`, `Dates rolled up`. Exit code must
+   be 0 with no `[FAIL]` lines. A `Not rolled up` line names a date the call
+   left alone because its rollup holds more than its normalized rows, or
+   because the rows it added do not count. Neither is expected on a clean
+   drain, so read it before going on.
 
 4. **Post-drain check.** Re-run the double-count query. It must still be empty.
 
@@ -257,7 +260,8 @@ Two honest ways to get one:
 Either way, when a real gap is drained: `Selected` matches the number of uncovered
 hours, `Observations inserted` is on the order of 250K per selected hour minus any
 `Unknown items` skipped on the FK guard (run `bootstrap-items` first if that count
-is large), `Dates rolled up` lists the touched UTC dates, and the double-count
+is large), `Dates ingested` lists the touched UTC dates and `Dates rolled up`
+the dates written (the same dates on a clean run), and the double-count
 query stays empty. That is the whole acceptance.
 
 One more expected wrinkle. If the command exits 1 naming missing `SNAPSHOT_S3_*`
