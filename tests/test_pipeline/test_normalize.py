@@ -35,9 +35,11 @@ _normalize_batch():
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import statistics
-from datetime import UTC, datetime, timedelta
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, time, timedelta
 
 import pytest
 
@@ -640,3 +642,491 @@ class TestNormalizeStageUsesRollupBaseline:
         ).fetchone()
         verify.close()
         assert row["z_score"] == pytest.approx(1.0)
+
+
+# ── Issue #178: a date normalized as of itself ────────────────────────────────
+#
+# The salvage copies old days into a database whose rollups run on past them,
+# so NormalizeStage has to normalize one date's rows against the days before
+# that date and nothing later. Fixed dates throughout: with as_of the stage
+# never reads the wall clock, and the control tests rely on these dates lying
+# far outside any wall-clock window.
+
+_AS_OF = date(2026, 3, 15)
+_AS_OF_CLOCK = datetime.combine(_AS_OF, time.max, tzinfo=UTC)
+
+# The two statements as they ran before #178, with whitespace squashed.
+_BASELINE_SQL_BEFORE_178 = (
+    "SELECT item_id, realm_slug, "
+    "SUM(price_sum) / SUM(obs_count) AS mean_p, "
+    "SUM(price_sum_sq) / SUM(obs_count) "
+    "- (SUM(price_sum) / SUM(obs_count)) "
+    "* (SUM(price_sum) / SUM(obs_count)) AS variance, "
+    "SUM(obs_count) AS n "
+    "FROM daily_rollup_item "
+    "WHERE item_id IN (?,?) "
+    "AND obs_date >= ? "
+    "GROUP BY item_id, realm_slug "
+    "HAVING SUM(obs_count) >= 2;"
+)
+_BATCH_SQL_BEFORE_178 = (
+    "SELECT obs_id, item_id, realm_slug, faction, observed_at, "
+    "source, min_buyout_raw, market_value_raw, "
+    "historical_value_raw, quantity_listed, num_auctions "
+    "FROM market_observations_raw "
+    "WHERE is_processed = 0 "
+    "ORDER BY obs_id "
+    "LIMIT"
+)
+
+
+def _squash(sql: str) -> str:
+    """Collapse every run of whitespace, so layout cannot fail a comparison."""
+    return " ".join(sql.split())
+
+
+def _day(offset: int) -> str:
+    """ISO date ``offset`` days from the as-of date (negative is earlier)."""
+    return (_AS_OF + timedelta(days=offset)).isoformat()
+
+
+def _as_of_db(tmp_path) -> str:
+    """A file database with the migrated schema and two registered items."""
+    from wow_forecaster.db.migrations import run_migrations
+
+    path = str(tmp_path / "as_of.db")
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    apply_schema(conn)
+    run_migrations(conn)
+    conn.execute(
+        "INSERT INTO item_categories (slug, display_name, archetype_tag) "
+        "VALUES ('test.cat', 'Test', 'test.tag');"
+    )
+    for item_id in (1001, 1002):
+        conn.execute(
+            "INSERT INTO items (item_id, name, category_id, archetype_id, "
+            "expansion_slug, quality, is_crafted, is_boe) "
+            "VALUES (?, 'Test Item', 1, NULL, 'tww', 'common', 0, 0);",
+            (item_id,),
+        )
+    conn.commit()
+    conn.close()
+    return path
+
+
+def _add_pending(
+    conn: sqlite3.Connection, obs_id: int, day: str, price_gold: float,
+    item_id: int = 1001, hour: int = 12,
+) -> None:
+    """One unprocessed raw row at 16 past ``hour`` UTC on ``day``, midday by default."""
+    conn.execute(
+        "INSERT INTO market_observations_raw "
+        "(obs_id, item_id, realm_slug, observed_at, source, "
+        " min_buyout_raw, num_auctions, is_processed) "
+        "VALUES (?, ?, 'us', ?, 'blizzard_api', ?, 1, 0);",
+        (obs_id, item_id, f"{day}T{hour:02d}:16:00+00:00", int(price_gold * 10_000)),
+    )
+
+
+def _add_history(
+    conn: sqlite3.Connection, obs_id: int, day: str, price_gold: float,
+    item_id: int = 1001,
+) -> None:
+    """A processed raw row, its normalized row, and the day's item rollup."""
+    stamp = f"{day}T12:16:00+00:00"
+    conn.execute(
+        "INSERT INTO market_observations_raw "
+        "(obs_id, item_id, realm_slug, observed_at, source, "
+        " min_buyout_raw, is_processed) "
+        "VALUES (?, ?, 'us', ?, 'blizzard_api', ?, 1);",
+        (obs_id, item_id, stamp, int(price_gold * 10_000)),
+    )
+    conn.execute(
+        "INSERT INTO market_observations_normalized "
+        "(obs_id, item_id, realm_slug, observed_at, price_gold, is_outlier) "
+        "VALUES (?, ?, 'us', ?, ?, 0);",
+        (obs_id, item_id, stamp, price_gold),
+    )
+    upsert_item_rollup(conn, "us", day)
+
+
+def _as_of_stage(db_path: str, batch_size: int = 1000):
+    from wow_forecaster.config import AppConfig, DatabaseConfig, PipelineConfig
+    from wow_forecaster.pipeline.normalize import NormalizeStage
+
+    config = AppConfig(
+        database=DatabaseConfig(db_path=db_path),
+        pipeline=PipelineConfig(normalize_batch_size=batch_size),
+    )
+    return NormalizeStage(config=config, db_path=db_path)
+
+
+def _unprocessed_ids(db_path: str) -> list[int]:
+    conn = sqlite3.connect(db_path)
+    try:
+        return [
+            row[0]
+            for row in conn.execute(
+                "SELECT obs_id FROM market_observations_raw "
+                "WHERE is_processed = 0 ORDER BY obs_id;"
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def _normalized_rows(db_path: str) -> list[tuple[int, float | None, int]]:
+    """``(obs_id, z_score, is_outlier)`` for every normalized row, by obs_id."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT obs_id, z_score, is_outlier "
+                "FROM market_observations_normalized ORDER BY obs_id, norm_id;"
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def _trace_stage_statements(monkeypatch) -> list[str]:
+    """Record every statement a stage runs on the connections it opens.
+
+    The stage imports ``get_connection`` at call time, so swapping the module
+    attribute is enough; the real connection is still what runs the work.
+    """
+    import wow_forecaster.db.connection as connection_mod
+
+    real = connection_mod.get_connection
+    statements: list[str] = []
+
+    @contextmanager
+    def traced(*args, **kwargs):
+        with real(*args, **kwargs) as conn:
+            conn.set_trace_callback(statements.append)
+            yield conn
+
+    monkeypatch.setattr(connection_mod, "get_connection", traced)
+    return statements
+
+
+def _batch_reads(statements: list[str]) -> list[str]:
+    """The squashed batch reads among traced statements."""
+    return [
+        _squash(sql)
+        for sql in statements
+        if "FROM market_observations_raw" in sql and "LIMIT" in sql
+    ]
+
+
+class TestBaselineUpperBound:
+    """`before` cuts the baseline off ahead of the date being normalized."""
+
+    def test_before_ignores_rollups_on_or_after_the_date(self, norm_db):
+        from wow_forecaster.pipeline import normalize as normalize_mod
+
+        _seed_rollup(norm_db, [
+            (1001, "us", 100.0, _day(-2)),
+            (1001, "us", 120.0, _day(-1)),
+            (1001, "us", 500.0, _day(0)),
+            (1001, "us", 900.0, _day(1)),
+        ])
+
+        bounded = normalize_mod._fetch_rolling_stats(
+            norm_db, {1001}, {"us"}, 30, now=_AS_OF_CLOCK, before=_AS_OF
+        )
+        assert bounded[(1001, "us")][0] == pytest.approx(110.0)
+
+        # Control: the same clock without the bound reads all four days.
+        unbounded = _fetch_rolling_stats(
+            norm_db, {1001}, {"us"}, 30, now=_AS_OF_CLOCK
+        )
+        assert unbounded[(1001, "us")][0] == pytest.approx(405.0)
+
+    def test_before_keeps_the_thirty_days_ahead_of_the_date(self, norm_db):
+        from wow_forecaster.pipeline import normalize as normalize_mod
+
+        _seed_rollup(norm_db, [
+            (1001, "us", 9999.0, _day(-31)),
+            (1001, "us", 100.0, _day(-30)),
+            (1001, "us", 120.0, _day(-1)),
+        ])
+
+        bounded = normalize_mod._fetch_rolling_stats(
+            norm_db, {1001}, {"us"}, 30, now=_AS_OF_CLOCK, before=_AS_OF
+        )
+        assert bounded[(1001, "us")][0] == pytest.approx(110.0)
+
+    def test_default_statement_is_the_one_from_before_178(self):
+        assert _squash(_rolling_stats_sql(2)) == _BASELINE_SQL_BEFORE_178
+
+    def test_bounded_statement_adds_one_upper_bound(self):
+        from wow_forecaster.pipeline import normalize as normalize_mod
+
+        bounded = _squash(normalize_mod._rolling_stats_sql(2, bounded=True))
+        assert bounded == _BASELINE_SQL_BEFORE_178.replace(
+            "AND obs_date >= ? ", "AND obs_date >= ? AND obs_date < ? "
+        )
+        assert bounded != _BASELINE_SQL_BEFORE_178
+
+    def test_bounded_statement_passes_the_existing_plan_pin(self, norm_db):
+        from wow_forecaster.pipeline import normalize as normalize_mod
+
+        _seed_rollup(norm_db, [
+            (1001, "us", 100.0, _day(-2)),
+            (1001, "us", 120.0, _day(-3)),
+            (1002, "us", 8.0, _day(-2)),
+        ])
+        sql = normalize_mod._rolling_stats_sql(2, bounded=True)
+        rows = norm_db.execute(
+            f"EXPLAIN QUERY PLAN {sql}", (1001, 1002, _day(-30), _day(0))
+        ).fetchall()
+        plan = " | ".join(str(row[-1]) for row in rows)
+
+        assert "SEARCH" in plan, f"Expected an index seek, got: {plan}"
+        assert "daily_rollup_item" in plan
+        assert "SCAN daily_rollup_item" not in plan, plan
+        assert "market_observations_normalized" not in plan, plan
+
+
+class TestNormalizeAsOf:
+    """`run(as_of=D)` normalizes D's rows against the days before D."""
+
+    def test_only_the_dates_rows_are_normalized(self, tmp_path):
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(-1), 100.0)
+        _add_pending(conn, 2, _day(0), 100.0)
+        _add_pending(conn, 3, _day(0), 110.0)
+        _add_pending(conn, 4, _day(1), 100.0)
+        conn.commit()
+        conn.close()
+
+        run = _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        assert _unprocessed_ids(db_path) == [1, 4]
+        assert [row[0] for row in _normalized_rows(db_path)] == [2, 3]
+        assert run.rows_processed == 2
+
+    def test_a_datetime_is_read_as_its_date(self, tmp_path):
+        """05:16 on the date still means the whole date.
+
+        The rows that tell are one from 01:16 that day, which is in, and one
+        from 02:16 the next day, which is out. Rows at midday cannot: bounds
+        built from the datetime itself hold them just the same, and a fixture
+        of nothing else let that mistake through a mutation run.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(-1), 100.0)
+        _add_pending(conn, 2, _day(0), 100.0, hour=1)
+        _add_pending(conn, 3, _day(0), 100.0)
+        _add_pending(conn, 4, _day(1), 100.0, hour=2)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path).run(
+            as_of=datetime(2026, 3, 15, 5, 16, tzinfo=UTC)
+        )
+
+        assert _unprocessed_ids(db_path) == [1, 4]
+
+    def test_the_window_opens_thirty_days_before_the_date(self, tmp_path):
+        """The clock sets where the window opens, and it is the date's own.
+
+        Day -30 holds 100 and 102 (mean 101, std 1), so 103 scores 2.0. Day
+        -31 holds 1000 twice. A clock one day early would let that day in, and
+        the same price would score about -1.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_history(conn, 1, _day(-31), 1000.0)
+        _add_history(conn, 2, _day(-31), 1000.0)
+        _add_history(conn, 3, _day(-30), 100.0)
+        _add_history(conn, 4, _day(-30), 102.0)
+        _add_pending(conn, 9, _day(0), 103.0)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        row = [r for r in _normalized_rows(db_path) if r[0] == 9][0]
+        assert row[1] == pytest.approx(2.0)
+
+    def test_price_is_screened_against_the_trailing_rollups(self, tmp_path):
+        """Later rollups exist and would make the price ordinary.
+
+        Trailing days hold 100 and 102 (mean 101, std 1), so 200 gold on the
+        date is 99 standard deviations out. Read with the later days as well
+        (500 and 1500), the same price sits inside one standard deviation.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_history(conn, 1, _day(-2), 100.0)
+        _add_history(conn, 2, _day(-1), 102.0)
+        _add_history(conn, 3, _day(1), 500.0)
+        _add_history(conn, 4, _day(2), 1500.0)
+        _add_pending(conn, 9, _day(0), 200.0)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        row = [r for r in _normalized_rows(db_path) if r[0] == 9][0]
+        assert row[2] == 1, f"expected the price flagged, got z={row[1]}"
+        assert row[1] == pytest.approx(99.0)
+
+    def test_wall_clock_run_falls_back_to_batch_statistics(self, tmp_path):
+        """Control for the default path: no rollup lies inside today's window."""
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_history(conn, 1, _day(-2), 100.0)
+        _add_history(conn, 2, _day(-1), 102.0)
+        _add_pending(conn, 9, _day(0), 200.0)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path).run()
+
+        row = [r for r in _normalized_rows(db_path) if r[0] == 9][0]
+        assert row[1] is None
+        assert row[2] == 0
+
+    def test_freshness_is_judged_at_the_as_of_clock(self, tmp_path, caplog):
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_history(conn, 1, _day(-2), 100.0)
+        _add_history(conn, 2, _day(-1), 102.0)
+        _add_pending(conn, 9, _day(0), 101.0)
+        conn.commit()
+        conn.close()
+
+        with caplog.at_level(logging.WARNING, logger="wow_forecaster.pipeline.normalize"):
+            _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        stale = [r.getMessage() for r in caplog.records if "stale rollups" in r.getMessage()]
+        assert stale == []
+
+    def test_rows_are_normalized_once_past_a_stray_of_another_date(self, tmp_path):
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(3), 100.0)
+        for obs_id in range(2, 9):
+            _add_pending(conn, obs_id, _day(0), 100.0 + obs_id)
+        conn.commit()
+        conn.close()
+
+        _as_of_stage(db_path, batch_size=3).run(as_of=_AS_OF)
+
+        assert _unprocessed_ids(db_path) == [1]
+        assert [row[0] for row in _normalized_rows(db_path)] == list(range(2, 9))
+
+
+class TestScopedBatchRead:
+    """The scoped read pages by key, and the default read is left alone."""
+
+    def test_scoped_read_seeks_past_the_last_id(self, norm_db):
+        from wow_forecaster.pipeline import normalize as normalize_mod
+
+        rows = norm_db.execute(
+            f"EXPLAIN QUERY PLAN {normalize_mod._SCOPED_BATCH_SQL}",
+            (0, _day(0), _day(1), 1000),
+        ).fetchall()
+        plan = " | ".join(str(row[-1]) for row in rows)
+
+        assert "rowid>?" in plan, plan
+        assert "idx_obs_raw_unprocessed" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
+
+    def test_default_run_issues_the_batch_statement_from_before_178(
+        self, tmp_path, monkeypatch
+    ):
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(0), 100.0)
+        _add_pending(conn, 2, _day(0), 110.0)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path).run()
+
+        reads = _batch_reads(statements)
+        assert reads, "no batch read was traced"
+        assert all(read.startswith(_BATCH_SQL_BEFORE_178) for read in reads), reads
+
+    def test_as_of_run_issues_the_scoped_statement(self, tmp_path, monkeypatch):
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(0), 100.0)
+        _add_pending(conn, 2, _day(0), 110.0)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        reads = _batch_reads(statements)
+        assert reads, "no batch read was traced"
+        for read in reads:
+            assert "obs_id >" in read, read
+            assert "observed_at >=" in read, read
+            assert "observed_at <" in read, read
+
+    def test_every_pending_read_of_an_as_of_run_is_held_to_the_date(
+        self, tmp_path, monkeypatch
+    ):
+        """The count, the item list and the batches: none reads another date's rows.
+
+        An item list read across every pending row returns the same items when
+        the dates share them, so only the statement can show it was scoped.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(3), 100.0)
+        _add_pending(conn, 2, _day(0), 100.0)
+        _add_pending(conn, 3, _day(0), 110.0)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path).run(as_of=_AS_OF)
+
+        pending_reads = [
+            _squash(sql)
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT")
+            and "market_observations_raw" in sql
+            and "is_processed = 0" in sql
+        ]
+        assert len(pending_reads) >= 3, pending_reads
+        for read in pending_reads:
+            assert "observed_at >=" in read, read
+            assert "observed_at <" in read, read
+
+    def test_each_batch_seeks_past_the_one_before(self, tmp_path, monkeypatch):
+        """Seven rows in batches of three: the key moves 0, 4, 7.
+
+        A key left at 0 normalizes the same rows, since each batch leaves the
+        index as it is marked processed. What it costs is walking past every
+        other date's unprocessed rows again on each batch, so the test reads
+        the key and not the result.
+        """
+        db_path = _as_of_db(tmp_path)
+        conn = sqlite3.connect(db_path)
+        _add_pending(conn, 1, _day(3), 100.0)
+        for obs_id in range(2, 9):
+            _add_pending(conn, obs_id, _day(0), 100.0 + obs_id)
+        conn.commit()
+        conn.close()
+        statements = _trace_stage_statements(monkeypatch)
+
+        _as_of_stage(db_path, batch_size=3).run(as_of=_AS_OF)
+
+        keys = [
+            int(re.search(r"obs_id > (\d+)", read).group(1))
+            for read in _batch_reads(statements)
+        ]
+        assert keys == [0, 4, 7]

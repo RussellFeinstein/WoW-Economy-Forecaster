@@ -4639,6 +4639,260 @@ def backfill_rollups_cmd(
     )
 
 
+@app.command("salvage-observations")
+def salvage_observations_cmd(
+    from_db: str | None = typer.Option(
+        None,
+        "--from-db",
+        help="The damaged database file to read. Opened immutable, never written.",
+    ),
+    until: str | None = typer.Option(
+        None,
+        "--until",
+        help="Last UTC date to salvage, exclusive (YYYY-MM-DD).",
+    ),
+    since: str | None = typer.Option(
+        None,
+        "--since",
+        help="First UTC date to salvage (YYYY-MM-DD). Defaults to the source's "
+             "oldest raw row, and is required when that row cannot be read.",
+    ),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="List what would be copied. Writes nothing and takes no lock.",
+    ),
+    limit_days: int | None = typer.Option(
+        None,
+        "--limit-days",
+        help="Stop after this many dates that had work.",
+    ),
+    config_path: str | None = typer.Option(
+        None,
+        "--config",
+        help="Path to TOML config file.",
+    ),
+) -> None:
+    """Copy the raw hours only a damaged database file still holds.
+
+    \b
+    For each UTC date from --since up to --until, oldest first: copy the hours
+    the target is missing, normalize the date as of itself (against the 30
+    days before it, never a later day), and write its rollups when they are
+    behind. The target is the configured database.
+
+    \b
+    The source has damage on record, so rows are checked one at a time and a
+    bad row is left out and counted. An hour is copied only when the source's
+    own ledger shows a capture in it, and each copied hour is compared with
+    the row count that capture recorded.
+
+    \b
+    Exit 1 when the run ended on an error ("stopped"), or completed with
+    something to review ("finished with"): an hour that came up short, did
+    not match its count, is missing, has no capture or could not be read,
+    rows left unprocessed, or rows dropped after copy. A dry run exits 1
+    when it already lists such an hour. Running the same command again picks
+    up where a stop left off.
+
+    \b
+    If the source's oldest row cannot be read, pass --since: it is then
+    taken as the start, and the report says so.
+
+    \b
+    Examples:
+        wow-forecaster salvage-observations --from-db old.db --until 2026-11-09 --dry-run
+        wow-forecaster salvage-observations --from-db old.db --until 2026-11-09 --limit-days 1
+        wow-forecaster salvage-observations --from-db old.db --until 2026-11-09
+    """
+    from wow_forecaster.pipeline.salvage_stage import (
+        OUTCOME_UNVERIFIED,
+        REVIEW_OUTCOMES,
+        SalvageRefusedError,
+        salvage_observations,
+    )
+
+    def _fail(message: str) -> None:
+        typer.echo(f"\n[ERROR] {message}", err=True)
+        raise typer.Exit(code=1)
+
+    def _parse(value: str, option: str) -> date:
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date()
+        except ValueError:
+            _fail(f"{option} must be YYYY-MM-DD, got {value!r}")
+        raise AssertionError("unreachable")  # _fail always exits
+
+    # Option errors come first and open nothing. They exit 1 with a plain
+    # line, not Typer's exit 2 panel, so their text can be read and asserted.
+    if not from_db:
+        _fail("--from-db is required")
+    if not until:
+        _fail("--until is required")
+    until_date = _parse(until, "--until")
+    since_date = _parse(since, "--since") if since else None
+    if since_date is not None and since_date >= until_date:
+        _fail(f"--since must be before --until, got {since_date} and {until_date}")
+    if limit_days is not None and limit_days < 1:
+        _fail(f"--limit-days must be at least 1, got {limit_days}")
+
+    config = _load_config_or_exit(config_path)
+    _configure_logging(config)
+
+    try:
+        result = salvage_observations(
+            config,
+            from_db=from_db,
+            until=until_date,
+            since=since_date,
+            dry_run=dry_run,
+            limit_days=limit_days,
+        )
+    except SalvageRefusedError as exc:
+        _fail(str(exc))
+
+    typer.echo("")
+    typer.echo(f"  Source : {result.source}")
+    typer.echo(f"  Target : {result.target}")
+    typer.echo(f"  Range  : {result.since} -> {result.until} (exclusive)")
+    if result.start_note:
+        typer.echo(f"  Note   : {result.start_note}")
+    typer.echo("")
+
+    def _counted(count: int, noun: str) -> str:
+        return f"{count:,} {noun}{'' if count == 1 else 's'}"
+
+    listed = []
+    for date_result in result.dates:
+        listed += [
+            hour
+            for hour in date_result.hours
+            if hour.outcome in REVIEW_OUTCOMES or hour.outcome == OUTCOME_UNVERIFIED
+        ]
+        if date_result.thin_rollup is not None:
+            # The date had a rollup and no raw rows, and was salvaged anyway.
+            held, on_record = date_result.thin_rollup
+            against = (
+                f"against {on_record:,} on record"
+                if on_record
+                else "and no hour of the date has a count on record"
+            )
+            typer.echo(
+                f"  {date_result.obs_date}  not skipped: its rollup holds"
+                f" {_counted(held, 'row')} {against}"
+            )
+        if date_result.skipped:
+            typer.echo(
+                f"  {date_result.obs_date}  skipped, rolled up already"
+                f" | rollup rows {date_result.rollup_rows:,}"
+                f" | captured {date_result.captured_rows:,}"
+            )
+        elif result.dry_run:
+            would_copy = [h for h in date_result.hours if h.outcome == "would copy"]
+            expected = sum(h.reference or 0 for h in would_copy)
+            noun = "hour" if len(would_copy) == 1 else "hours"
+            typer.echo(
+                f"  {date_result.obs_date}  would copy {len(would_copy)} {noun}"
+                f" (about {expected:,} rows) | already held {date_result.hours_held}"
+            )
+        else:
+            share = date_result.outlier_share
+            states = ", ".join(sorted(set(date_result.gap_states.values()))) or "-"
+            dropped = ""
+            if date_result.dropped:
+                reasons = ", ".join(
+                    f"{reason} {count:,}"
+                    for reason, count in sorted(date_result.dropped.items())
+                )
+                dropped = f" | dropped after copy {date_result.rows_dropped:,} ({reasons})"
+            typer.echo(
+                f"  {date_result.obs_date}"
+                f"  hours {date_result.hours_copied}"
+                f" | read {date_result.rows_read:,}"
+                f" | copied {date_result.rows_copied:,}"
+                f" | rejected {date_result.rows_rejected:,}"
+                f" | normalized {date_result.rows_normalized:,}"
+                f" | outliers {'-' if share is None else format(share, '.1%')}"
+                f" | flagged, not rolled up {date_result.fully_flagged_items:,}"
+                f" | other realms {date_result.other_realm_rows:,}"
+                f"{dropped}"
+                f" | {states}"
+            )
+    if not result.dates:
+        typer.echo("  Nothing to salvage in the range.")
+
+    if listed:
+        typer.echo("")
+        typer.echo("  Hours to read:")
+        for hour in listed:
+            parts = [f"    {hour.hour} {hour.outcome}"]
+            if hour.rows_read or hour.rows_copied:
+                parts.append(f"read {hour.rows_read:,}")
+                parts.append(f"copied {hour.rows_copied:,}")
+            if hour.rejected:
+                reasons = ", ".join(
+                    f"{reason} {count:,}" for reason, count in sorted(hour.rejected.items())
+                )
+                parts.append(f"rejected {hour.rows_rejected:,} ({reasons})")
+            if hour.reference is not None:
+                parts.append(f"count on record {hour.reference:,}")
+            if hour.error:
+                parts.append(hour.error)
+            typer.echo(" | ".join(parts))
+
+    typer.echo("")
+    if result.dates_remaining:
+        noun = "date remains" if result.dates_remaining == 1 else "dates remain"
+        typer.echo(f"  {result.dates_remaining} {noun} in the range (--limit-days).")
+
+    review_count = len(result.review_hours)
+
+    if result.dry_run:
+        typer.echo("  [DRY RUN] No data written.")
+        if result.stopped is not None:
+            _fail(f"salvage-observations stopped: {result.stopped}")
+        if review_count:
+            # The same hours a real run would list, so the same exit code.
+            _fail(
+                "salvage-observations dry run found "
+                f"{_counted(review_count, 'hour')} to review."
+            )
+        return
+
+    typer.echo(
+        f"  Hours compared   : {result.hours_compared} of {result.hours_read} read"
+    )
+    if result.unprocessed_remaining is None:
+        # A stopped run whose count could not be read either. Not zero.
+        typer.echo("  Unprocessed left : not read")
+    elif result.unprocessed_remaining:
+        first, last = result.unprocessed_span or ("?", "?")
+        typer.echo(
+            f"  Unprocessed left : {result.unprocessed_remaining:,} rows, {first} to {last}"
+        )
+    else:
+        typer.echo("  Unprocessed left : 0")
+    typer.echo("")
+
+    if result.stopped is not None:
+        # The one ending that is a failed call for the recovery's crash path.
+        _fail(f"salvage-observations stopped: {result.stopped}")
+
+    if result.needs_review:
+        reasons = []
+        if review_count:
+            reasons.append(f"{_counted(review_count, 'hour')} to review")
+        if result.unprocessed_remaining:
+            reasons.append(f"{result.unprocessed_remaining:,} unprocessed rows left")
+        if result.nothing_verified:
+            reasons.append("no hour that could be checked against a count")
+        if result.rows_dropped:
+            reasons.append(f"{_counted(result.rows_dropped, 'row')} dropped after copy")
+        _fail(f"salvage-observations finished with {', '.join(reasons)}.")
+
+    typer.echo("[OK] salvage-observations complete.")
+
+
 # ── Entry point ───────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":

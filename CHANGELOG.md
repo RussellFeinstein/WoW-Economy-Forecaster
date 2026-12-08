@@ -7,6 +7,21 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.17.0] - 2026-12-07
+
+### Added
+- `salvage-observations` copies the raw hours that only a damaged database file still holds into the configured database, then normalizes and rolls up each UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178), one of the gates for the recovery in [#175](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/175)). `--from-db` names the old file, `--until` and `--since` bound the dates, `--dry-run` lists what would be copied and writes nothing, and `--limit-days` stops after that many dates.
+  - The old file is opened immutable and is never changed: no lock is taken and no `-wal` or `-shm` file appears beside it. A file with a pending `-wal` or `-journal`, or with no index on `observed_at`, is refused.
+  - Rows are checked one at a time. A row with a value of the wrong type, an unknown faction or source, a negative price or count, a date outside the hour it was read for, a date that is not in UTC, or an unknown item is left out and counted, so one damaged row cannot stop the run or cost its hour.
+  - If normalize fails on a date, that date's unprocessed rows in the configured database go through the same check. Rows that fail are deleted and reported as dropped after copy, and normalize runs once more, so a row damaged on its way in cannot stop every rerun at the same date.
+  - An hour is copied only when the old file's own ledger shows a capture in it, and each copied hour is compared with the row count that capture recorded. Hours that come up short, do not match, are missing, have no capture, or cannot be read are listed and the command exits 1. A dry run exits 1 when it already lists such an hour.
+  - A date that already has a rollup and no raw rows is skipped, so a rerun after the pruner has cleared the salvaged rows costs nothing. The rollup has to hold at least a hundredth of the rows recorded for the date, so one stray rollup row does not skip a date that was never salvaged. A run that stops part way reports the rows it left unprocessed and is finished by running the same command again.
+  - `--since` defaults to the old file's oldest raw row. When that row cannot be read, or the file holds no raw rows, the command asks for `--since`, which then stands in as the start.
+
+### Changed
+- The hourly lock file names the command that holds it. A lock taken by `salvage-observations` says so; one taken by `sync-snapshots` reads as before.
+- The normalize stage can normalize one UTC date as of itself ([#178](https://github.com/RussellFeinstein/WoW-Economy-Forecaster/issues/178)). `NormalizeStage.run(as_of=date)` reads only that date's unprocessed rows and screens them against the 30 days of rollups before the date, never the date itself or a later one. A scheduled run passes no date and issues the same statements as before.
+
 ## [2.16.0] - 2026-12-07
 
 ### Fixed

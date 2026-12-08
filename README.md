@@ -179,7 +179,7 @@ tests/
 | ML | **LightGBM** | Fast training, handles mixed types, interpretable feature importances |
 | HTTP | **httpx** | Async-capable, used for Blizzard OAuth2 + API calls |
 | Reporting | **CLI-first + optional Streamlit** | Terminal reports work headlessly; Streamlit is zero-cost when not needed |
-| Tests | **pytest** | Standard; 1,842 tests across 24 groups |
+| Tests | **pytest** | Standard; 1,991 tests across 24 groups |
 
 ### Transfer Learning Architecture
 
@@ -363,6 +363,67 @@ the table even when the range holds no normalized rows.
 ```bash
 wow-forecaster backfill-rollups    [--realm SLUG] [--from-date YYYY-MM-DD] [--to-date YYYY-MM-DD] \
                                    [--only-behind] [--batch-days N] [--dry-run]
+```
+
+### Observation Salvage
+
+Copies the raw hours that only a damaged database file still holds into the
+configured database, then normalizes and rolls up each UTC date as of itself.
+The cloud bucket keeps 30 days, so after an outage longer than that the older
+hours survive only in the old file.
+
+The source file is never changed and nothing read from it is trusted:
+
+- It is opened immutable on its own connection, so no lock is taken and no
+  `-wal` or `-shm` file appears beside it. A source with a non-empty `-wal` or
+  `-journal` is refused. So are a source with no index on `observed_at`, where
+  every hour probe would scan the table, and a source that is the configured
+  database.
+- An hour is copied only when the source's own ledger shows a capture in it.
+- Rows are checked one at a time. A row with a value of the wrong type, an
+  unknown faction or source, a negative price or count, a date outside the hour
+  it was read for, a date that is not in UTC, or an item the target does not
+  know is left out and counted.
+- Each copied hour is compared with the row count its capture recorded.
+- If normalize then fails on a date, that date's unprocessed rows in the
+  configured database go through the same check. Rows that fail are deleted and
+  reported as dropped after copy, and normalize runs once more. A row can be
+  damaged on its way into the new file too, and without this every rerun would
+  stop at the same date.
+
+Each date is normalized against the 30 days of rollups before it and never a
+later day, so a price from October is not screened against December. A date
+that already has a rollup and no raw rows is skipped, which makes a rerun after
+the pruner has cleared the salvaged rows free. The rollup has to hold at least
+a hundredth of the rows the source's ledger recorded for the date: one stray
+rollup row is not a salvaged date, and such a date is salvaged and says so on
+its line. `--dry-run` lists what would be copied, takes no lock and writes
+nothing. `--limit-days N` stops after N dates that had work.
+
+`--since` defaults to the source's oldest raw row. If that row cannot be read,
+or the source holds no raw rows, the command refuses and asks for `--since`,
+which then stands in as the start.
+
+| Hour reads | Meaning | Exit |
+|---|---|---|
+| `short` | rows were left out by the row check; the count, where there is one, otherwise agrees | 1 |
+| `mismatch` | the rows read differ from the count on record | 1 |
+| `missing` | a capture is on record and neither file holds the hour | 1 |
+| `no capture` | rows with no capture on record; not copied | 1 |
+| `raising` | the source could not be read for that hour; nothing copied | 1 |
+| `unverified` | the capture's run never recorded a count; copied | 0 |
+
+A run also exits 1 when it copied rows and could not check a single hour
+against a count, when it left rows unprocessed, and when it dropped rows after
+copy. A dry run exits 1 when it already lists an hour from the table above. The
+last line reads `finished with ...` when there is something to review and
+`stopped: <error>` when the run ended on an error from the target database. A
+stopped run still reports the unprocessed rows it left. In both cases the same
+command run again picks up where it left off.
+
+```bash
+wow-forecaster salvage-observations --from-db PATH --until YYYY-MM-DD [--since YYYY-MM-DD] \
+                                    [--dry-run] [--limit-days N]
 ```
 
 ### Database Backup
@@ -724,7 +785,7 @@ Freshness badges: Every tab shows a green/orange/red badge (`FRESH` / `STALE` / 
 ## Running Tests
 
 ```bash
-# All 1,842 tests
+# All 1,991 tests
 pytest
 
 # With coverage

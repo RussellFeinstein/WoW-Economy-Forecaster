@@ -70,6 +70,7 @@ class TestCLIHelp:
             "report-recipe-status",
             "sync-snapshots",
             "backfill-rollups",
+            "salvage-observations",
         ],
     )
     def test_help_exits_zero(self, command):

@@ -372,6 +372,7 @@ def hourly_lock(
     wait_seconds: float = 900.0,
     stale_minutes: float = LOCK_STALE_MINUTES,
     poll_seconds: float = 5.0,
+    owner: str = "sync-snapshots",
 ) -> Iterator[None]:
     """Hold ``data/db/.hourly.lock`` for the duration of the block.
 
@@ -388,6 +389,10 @@ def hourly_lock(
 
     A lock older than ``stale_minutes`` is taken over, matching the bat.
 
+    ``owner`` is the first word written into the lock file, so a lock found
+    on disk says which command holds it. The drain is no longer the only
+    Python holder: ``salvage-observations`` takes the same lock per date.
+
     Raises:
         TimeoutError: If the lock stays held by a live run past ``wait_seconds``.
     """
@@ -400,7 +405,7 @@ def hourly_lock(
         try:
             # Exclusive create: atomic, so two racing syncs cannot both win.
             with open(path, "x", encoding="utf-8") as handle:
-                handle.write(f"sync-snapshots {datetime.now().isoformat()}\n")
+                handle.write(f"{owner} {datetime.now().isoformat()}\n")
             acquired = True
             break
         except FileExistsError:
