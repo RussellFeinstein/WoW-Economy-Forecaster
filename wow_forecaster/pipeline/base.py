@@ -166,9 +166,16 @@ class PipelineStage(ABC):
             ) as conn:
                 repo = RunMetadataRepository(conn)
                 if run.run_id is None:
-                    run.run_id = repo.insert_run(run)
+                    run_id = repo.insert_run(run)
                 else:
+                    run_id = run.run_id
                     repo.update_run(run)
+            # Handed over only once the row is committed, which happens on
+            # leaving the block.  A commit that fails is rolled back, and an
+            # id taken from the insert would then name a row that does not
+            # exist: a stage that writes its run row early reads this id to
+            # decide whether the row is there (issue #180).
+            run.run_id = run_id
         except Exception as exc:
             logger.error(
                 "Failed to persist RunMetadata for run_slug=%s: %s",

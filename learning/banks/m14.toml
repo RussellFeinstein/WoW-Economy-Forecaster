@@ -882,7 +882,8 @@ rubric = [
   "`PipelineStage.run()` inserts the run row only after `_execute` returns, so `run.run_id` is None for the whole of `_execute`",
   "The stage now writes the run row first, inside the hourly lock, and the wrapper's write at the end becomes an update of the same row",
   "`_persist_run` logs any failure and returns, so the id can still be None: the stage checks it and raises before it ingests anything",
-  "The hourly lock keeps out the hourly run only; the daily run and the backup do not take it, so the insert can still time out inside the lock",
+  "The hourly lock keeps out the hourly run, the salvage and another drain; the daily run's stages write without taking it, so the insert can still time out inside the lock",
+  "The helper hands the id over only after the commit, because an id taken from the insert survives a commit that was rolled back",
   "A killed call leaves a run row reading `started` with a count of zero, and its ledger rows point at it",
 ]
 answer = """
@@ -903,11 +904,22 @@ a run. It logs any failure and returns, so that a problem writing the run row
 cannot hide the error the stage itself raised. Used at the start, that means a
 busy or damaged database leaves the id None and the stage carries on, writing
 every ledger row with no run again and printing nothing. Holding the hourly
-lock removes one writer, the hourly run. The daily run and the backup do not
-take that lock, and a write that waits on one of them gives up after 30
-seconds. So the stage checks the id and raises before it ingests anything. Its
-message says the cause is in the log line above, because the function that
-knew the cause has already logged it and returned.
+lock removes the hourly run, the salvage and another drain. The daily run's
+stages write without taking that lock, and a write that waits on one of them
+gives up after 30 seconds. (The backup is not in that list. It only reads the
+file, and in WAL mode a reader neither blocks a writer nor waits for one.) So
+the stage checks the id and raises before it does anything else. Its message
+names the log line that has the cause, because the function that knew the
+cause has already logged it and returned.
+
+The check had a hole of its own, found by a review that ran the code and did
+not stop at reading it. The helper set the id from the insert, inside the
+connection block, and the commit happens on leaving the block. A commit that
+failed was rolled back and logged, and the id stayed on the run. The check
+read an id and passed, with no row behind it. The ledger rows then failed
+their foreign key, or pointed at whichever run row took that id next. The
+helper now hands the id over only after the commit. An id is evidence that an
+insert ran. Whether the row exists is decided by the commit.
 
 A call that is killed now leaves evidence. Its run row is there, reading
 `started` with a count of zero, and each object it committed has a ledger row
@@ -917,7 +929,8 @@ a call finishes, so for a killed call only the raw table knows.
 
 The general shape: a helper that swallows its own errors is safe where its
 failure is a side note and unsafe where its result is needed. When you borrow
-one for a step the rest depends on, check that it produced what you came for.
+one for a step the rest depends on, check that it produced what you came for,
+and check the thing itself, not a value that was set on the way to it.
 """
 source = "wow_forecaster/pipeline/sync_stage.py"
 anchor = "The run row goes in first, so every ledger row this call writes"

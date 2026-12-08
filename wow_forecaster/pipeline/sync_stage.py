@@ -29,9 +29,12 @@ Design notes:
   ledger row names the call that wrote it.  ``PipelineStage.run()`` writes
   that row only after ``_execute`` returns; its write at the end is now an
   update of the same row.  A call that cannot write the row raises before
-  it ingests anything.  A call that is killed leaves the row reading
+  it does anything else.  A call that is killed leaves the row reading
   ``started`` with a count of zero: its ledger rows say which objects it
-  committed, and only the raw table says how many rows those were.
+  committed, and only the raw table says how many rows those were.  A call
+  that finished and then failed its last write reads the same, so
+  ``started`` means that write did not happen, and ``success`` means the
+  stage returned, not that every step in it worked.
 - **Every call finishes what an earlier call left, not only its own ingest**
   (issue #179).  The ledger marks an object ingested as soon as its rows are
   in, so a call that fails or dies after that leaves rows and dates no later
@@ -78,10 +81,15 @@ logger = logging.getLogger(__name__)
 SOURCE = "blizzard_api"
 
 # _persist_run logs the exception and returns, so the raise cannot carry the
-# cause.  A busy database and a damaged one call for different responses.
+# cause, and a busy database and a damaged one call for different responses.
+# The log goes to stdout and the log file and this message to stderr, so it
+# names the line by its words and not by where it sits.  "At the start of the
+# call", because the stage wrapper tries the write again as the call ends, and
+# when that succeeds this text is stored on the row it wrote.
 RUN_ROW_NOT_WRITTEN = (
-    "the sync run row could not be written, so nothing was ingested; "
-    "the cause is in the log line above"
+    "the sync run row could not be written at the start of the call, so "
+    "nothing was ingested; the cause is on the log line that says "
+    "'Failed to persist RunMetadata'"
 )
 
 
@@ -201,10 +209,11 @@ class SyncSnapshotsStage(PipelineStage):
             # can name it (issue #180).  The stage wrapper writes the row only
             # after _execute returns, which left every ledger row with no run.
             # Inside the lock, so an hourly run is not holding the database.
-            # The daily run and the backup do not take this lock, and
+            # The daily run's stages write without taking this lock, and
             # _persist_run logs a failure and returns: hence the check.  A
             # call with no run row would write its ledger rows with no run
-            # again and say nothing.
+            # again and say nothing.  Every call is checked, also one with
+            # only an earlier call's rows to finish.
             self._persist_run(run)
             if run.run_id is None:
                 raise RuntimeError(RUN_ROW_NOT_WRITTEN)
@@ -446,8 +455,8 @@ class SyncSnapshotsStage(PipelineStage):
         again and writes under one ``BEGIN IMMEDIATE`` (issue #177).  Handing
         that function the whole range would count every date under the write
         lock, behind or not, in transactions that follow one another with no
-        gap another writer can use; the daily forecast and the backup do not
-        take the hourly lock and give up on a busy database after 30 seconds.
+        gap another writer can use; the daily run's stages write without
+        taking the hourly lock and give up on a busy database after 30 seconds.
         One date at a time also means a failure part way leaves the dates
         already written on the result.
 
