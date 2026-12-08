@@ -7,6 +7,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [2.17.2] - 2026-12-08
+
 ### Fixed
 - Every ledger row `sync-snapshots` writes now carries the id of the run that wrote it (issue #180). The run row was inserted only after the stage had returned, so each `ingestion_snapshots` row a drain wrote had an empty `run_id` and no drained object could be traced to its call. The run row is now written first, inside the lock, and updated at the end. Rows written before this fix keep an empty `run_id`.
 - A `sync-snapshots` call that cannot write its run row stops before it does anything else and exits 1 with `the sync run row could not be written at the start of the call`. The cause is on the log line that says `Failed to persist RunMetadata`; `database is locked` there means another process had the database, nothing was written, and the command can be run again. Without the check such a call would have written its ledger rows with no run again and printed nothing.
