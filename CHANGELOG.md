@@ -7,6 +7,13 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- Every ledger row `sync-snapshots` writes now carries the id of the run that wrote it (issue #180). The run row was inserted only after the stage had returned, so each `ingestion_snapshots` row a drain wrote had an empty `run_id` and no drained object could be traced to its call. The run row is now written first, inside the lock, and updated at the end. Rows written before this fix keep an empty `run_id`.
+- A `sync-snapshots` call that cannot write its run row stops before it ingests anything and exits 1 with `the sync run row could not be written`; the cause is in the log line above it. Without the check such a call would have written its ledger rows with no run again and printed nothing.
+
+### Changed
+- A `sync-snapshots` call that is killed now leaves a `sync_snapshots` run row reading `started`, with the ledger rows of the objects it committed pointing at it. It used to leave no run row. That row's count stays 0, because the count is written when a call finishes.
+
 ## [2.17.1] - 2026-12-07
 
 ### Fixed

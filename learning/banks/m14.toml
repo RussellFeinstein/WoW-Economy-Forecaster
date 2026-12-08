@@ -868,3 +868,57 @@ will skip the rest forever after one failure.
 source = "wow_forecaster/pipeline/sync_stage.py"
 anchor = "an object ingested as soon as its rows are in, so a call that"
 see_also = ["docs/cloud-capture.md", "wow_forecaster/db/rollup.py"]
+
+[[question]]
+id = "m14-q20"
+kind = "recall"
+prompt = """
+Through v2.17.1 every `ingestion_snapshots` row the drain wrote had an empty
+`run_id`, though the stage passed `run_id=run.run_id` on every insert. Where
+did the empty value come from, why is calling `_persist_run(run)` at the top of
+the stage not enough on its own, and what does a killed call leave behind now?
+"""
+rubric = [
+  "`PipelineStage.run()` inserts the run row only after `_execute` returns, so `run.run_id` is None for the whole of `_execute`",
+  "The stage now writes the run row first, inside the hourly lock, and the wrapper's write at the end becomes an update of the same row",
+  "`_persist_run` logs any failure and returns, so the id can still be None: the stage checks it and raises before it ingests anything",
+  "The hourly lock keeps out the hourly run only; the daily run and the backup do not take it, so the insert can still time out inside the lock",
+  "A killed call leaves a run row reading `started` with a count of zero, and its ledger rows point at it",
+]
+answer = """
+From the order in which two rows are written. `PipelineStage.run()` builds the
+`RunMetadata` object, calls `_execute`, and only then calls `_persist_run`,
+which is where the row is inserted and the object gets its id. Inside
+`_execute` the id is None from the first line to the last, so
+`run_id=run.run_id` wrote NULL on every ledger row: all 113 of them in
+production when it was read on 2026-12-06. The hourly ingest writes its run
+row at the start of `_execute` for exactly this reason. The drain never did.
+
+The fix is that same call, placed first inside the hourly lock, ahead of the
+selection. The wrapper's write at the end then finds an id and updates the
+row, so one call is still one run row.
+
+The call alone is not enough, because `_persist_run` was written for the end of
+a run. It logs any failure and returns, so that a problem writing the run row
+cannot hide the error the stage itself raised. Used at the start, that means a
+busy or damaged database leaves the id None and the stage carries on, writing
+every ledger row with no run again and printing nothing. Holding the hourly
+lock removes one writer, the hourly run. The daily run and the backup do not
+take that lock, and a write that waits on one of them gives up after 30
+seconds. So the stage checks the id and raises before it ingests anything. Its
+message says the cause is in the log line above, because the function that
+knew the cause has already logged it and returned.
+
+A call that is killed now leaves evidence. Its run row is there, reading
+`started` with a count of zero, and each object it committed has a ledger row
+pointing at it. Before, a killed drain left no run row at all. What that row
+cannot say is how many raw rows those objects held: the count is written when
+a call finishes, so for a killed call only the raw table knows.
+
+The general shape: a helper that swallows its own errors is safe where its
+failure is a side note and unsafe where its result is needed. When you borrow
+one for a step the rest depends on, check that it produced what you came for.
+"""
+source = "wow_forecaster/pipeline/sync_stage.py"
+anchor = "The run row goes in first, so every ledger row this call writes"
+see_also = ["wow_forecaster/pipeline/base.py", "docs/cloud-capture.md"]

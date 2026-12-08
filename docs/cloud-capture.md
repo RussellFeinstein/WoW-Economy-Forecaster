@@ -201,6 +201,18 @@ Limits:
 
 `--dry-run` reports what a real run would act on: `Would roll up` lists the dates of the objects it selected, the dates of rows waiting, and the dates behind now; `Not rolled up` names any date that would shrink; and `Not normalized` gives the count and dates of raw rows waiting. The waiting rows are what show a call that died between ingest and normalize, since its objects are on the ledger and select nothing, and nothing is behind until something is normalized. A dry run takes no lock and writes no data; it does record its own run row.
 
+### The run behind a ledger row (issue #180)
+
+Every row the drain writes to `ingestion_snapshots` carries the id of the `sync_snapshots` run that wrote it. Through v2.17.1 none did. The stage passed `run_id=run.run_id` on every insert, but the run row is inserted by the stage wrapper after the stage returns, so the id was empty for the whole call.
+
+The run row is now written first, inside the lock, and the write at the end updates that same row. Three things follow:
+
+- **A call that cannot write its run row ingests nothing.** The helper that writes the row logs a failure and returns, so the stage checks the id and stops with `the sync run row could not be written`. The cause (a busy database, or a damaged one) is in the log line above that message. The hourly lock keeps the hourly run out; the daily run and the backup do not take it, so a write that waits on one of them can still give up after 30 seconds.
+- **A call that is killed leaves a run row.** It reads `started` with a count of zero, and each object the call committed has a ledger row pointing at it. Before, a killed drain left no run row at all.
+- **The count belongs to a finished call.** A `success` row's `rows_processed` equals the raw rows in the hours its ledger rows name. A killed call's row never got its count, so for those objects only the raw table says how many rows there were.
+
+The rows written before this fix keep an empty `run_id`. There is nothing to fill them from.
+
 ## Out of scope, noted for later
 
 - Capturing the API's `Last-Modified` response header into `_meta` would let the catch-up path dedupe on the AH snapshot's own identity rather than on the UTC hour, which is a coarser proxy. `BlizzardClient` discards headers today, and changing `observed_at` semantics would touch the whole history, so the hour rule stands.

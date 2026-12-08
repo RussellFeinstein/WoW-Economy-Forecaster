@@ -25,6 +25,13 @@ Design notes:
   run retries it.  One bad object does not abandon the rest of the backlog.
 - **Holds the hourly lock** for the write phase so a catch-up run and an
   overrunning hourly run never write concurrently.
+- **The run row is written first, inside the lock** (issue #180), so every
+  ledger row names the call that wrote it.  ``PipelineStage.run()`` writes
+  that row only after ``_execute`` returns; its write at the end is now an
+  update of the same row.  A call that cannot write the row raises before
+  it ingests anything.  A call that is killed leaves the row reading
+  ``started`` with a count of zero: its ledger rows say which objects it
+  committed, and only the raw table says how many rows those were.
 - **Every call finishes what an earlier call left, not only its own ingest**
   (issue #179).  The ledger marks an object ingested as soon as its rows are
   in, so a call that fails or dies after that leaves rows and dates no later
@@ -69,6 +76,13 @@ from wow_forecaster.pipeline.ingest import parse_blizzard_records
 logger = logging.getLogger(__name__)
 
 SOURCE = "blizzard_api"
+
+# _persist_run logs the exception and returns, so the raise cannot carry the
+# cause.  A busy database and a damaged one call for different responses.
+RUN_ROW_NOT_WRITTEN = (
+    "the sync run row could not be written, so nothing was ingested; "
+    "the cause is in the log line above"
+)
 
 
 def _is_iso_date(text: str) -> bool:
@@ -183,6 +197,18 @@ class SyncSnapshotsStage(PipelineStage):
         # decided to ingest.
         lock_path = self._lock_path()
         with hourly_lock(lock_path, wait_seconds=cfg.lock_wait_seconds):
+            # The run row goes in first, so every ledger row this call writes
+            # can name it (issue #180).  The stage wrapper writes the row only
+            # after _execute returns, which left every ledger row with no run.
+            # Inside the lock, so an hourly run is not holding the database.
+            # The daily run and the backup do not take this lock, and
+            # _persist_run logs a failure and returns: hence the check.  A
+            # call with no run row would write its ledger rows with no run
+            # again and say nothing.
+            self._persist_run(run)
+            if run.run_id is None:
+                raise RuntimeError(RUN_ROW_NOT_WRITTEN)
+
             selected = self._select(keys, since, now, retention_cutoff, max_objects)
             self._log_selection(selected, since)
 
