@@ -1569,8 +1569,15 @@ class TestLedgerRunId:
         # does, by the words that line starts with.  The log goes to stdout
         # and a file and the error to stderr, so "the line above" is no help.
         assert "Failed to persist RunMetadata" in str(raised.value)
-        assert "Failed to persist RunMetadata" in caplog.text
-        assert "database is locked" in caplog.text
+        # Only records that start with those words count: the stage wrapper
+        # logs the refusal itself, and the refusal quotes them.
+        causes = [
+            record.getMessage()
+            for record in caplog.records
+            if record.getMessage().startswith("Failed to persist RunMetadata")
+        ]
+        assert causes
+        assert "database is locked" in causes[0]
 
     def test_a_repair_only_call_that_cannot_write_its_run_row_touches_nothing(
         self, drain, monkeypatch
@@ -1657,6 +1664,22 @@ class TestLedgerRunId:
         assert _sql(drain.db, _LEDGER_ROWS) == [(0,)]
         runs = _sql(drain.db, _SYNC_RUNS)
         assert [(status, rows) for _, status, rows in runs] == [("success", 0)]
+
+    def test_a_dry_run_is_not_refused_for_its_run_row(self, drain, monkeypatch):
+        from wow_forecaster.db.repositories.forecast_repo import RunMetadataRepository
+
+        # Green before the fix as well.  A dry run writes no ledger row, so
+        # it needs no run row up front: the check belongs to calls that
+        # write, and a dry run is what the runbook reads to decide.
+        drain.add(_at(3))
+
+        def refuse(self, run):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(RunMetadataRepository, "insert_run", refuse)
+        result = drain.run(dry_run=True)
+
+        assert result.selected == 1
 
     def test_a_call_with_nothing_to_do_writes_one_run_row(self, drain):
         # Green before the fix as well.

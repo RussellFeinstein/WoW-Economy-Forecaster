@@ -120,6 +120,7 @@ class TestPersistRun:
         stage._persist_run(run)
 
         assert self._rows(stage) == [(first_id, "success")]
+        assert run.run_id == first_id
 
 
 class TestAllStubsHaveCorrectStageName:
